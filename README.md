@@ -1,6 +1,13 @@
-# Quasar-eGPU
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/quasar-egpu-lockup-dark.png">
+    <img src="docs/assets/quasar-egpu-lockup-light.png" alt="Quasar / egpu" width="420">
+  </picture>
+</p>
 
-**English** · [简体中文](README_CN.md) · [quasar](../quasar) · [quasar-kernels](../quasar-kernels) · [quasar-theory](../quasar-theory)
+<p align="center">
+  <b>English</b> · <a href="README_CN.md">简体中文</a> · <a href="../quasar">quasar</a> · <a href="../quasar-kernels">quasar-kernels</a> · <a href="../quasar-theory">quasar-theory</a>
+</p>
 
 Quasar-eGPU is a user-space AMD eGPU driver overlay, transport layer, and zero-copy Metal DMA bridge for Apple Silicon Macs over Thunderbolt / USB4, built on top of [tinygrad](https://github.com/tinygrad/tinygrad) and TinyGPU. It was developed and tested on an **Apple M5 Ultra (256 GiB, macOS)** connected to an **AMD Radeon AI PRO R9700 32 GiB (`gfx1201`, PCI `1002:7551`)** in a Thunderbolt 5 PCIe enclosure (USB4 v2, 80 Gb/s), without official macOS AMD eGPU drivers or ROCm.
 
@@ -18,6 +25,12 @@ It works in two layers:
 - **R9700 SMU v14 compute profile and live telemetry ([`bench/smu_telemetry.py`](bench/smu_telemetry.py)):** Disables `ATHUB_MMHUB_PG` and `AllowGfxOff`, enables `WORKLOAD_PPLIB_COMPUTE_BIT` and hard `UCLK`/`FCLK` floors, and reads real-time clocks, board power (`300 W` PPT), edge/hotspot/memory/VR temperatures, and fan RPM via `TABLE_SMU_METRICS = 5` ([sample telemetry](results/smu14-live-telemetry.json)).
 
 ### 2. DMA allocation speed and zero-copy Metal bridge
+
+<p align="center">
+  <img src="docs/assets/egpu_benchmarks.png" alt="Quasar-eGPU transport, DMA allocation, and zero-copy Metal shared page benchmarks" width="96%">
+  <br>
+  <sub>Measured on Apple M5 Ultra (256 GiB) + Thunderbolt 5 AMD R9700 (1002:7551); Panel B measured on local RAM BAR backend.</sub>
+</p>
 
 Measured on an Apple M5 Ultra (256 GiB, 16 KiB host pages) against the installed signed `org.tinygrad.tinygpu.driver2` v1 service:
 

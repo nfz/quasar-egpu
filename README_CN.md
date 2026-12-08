@@ -1,6 +1,13 @@
-# Quasar-eGPU
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/quasar-egpu-lockup-dark.png">
+    <img src="docs/assets/quasar-egpu-lockup-light.png" alt="Quasar / egpu" width="420">
+  </picture>
+</p>
 
-[English](README.md) · **简体中文** · [quasar](../quasar) · [quasar-kernels](../quasar-kernels) · [quasar-theory](../quasar-theory)
+<p align="center">
+  <a href="README.md">English</a> · <b>简体中文</b> · <a href="../quasar">quasar</a> · <a href="../quasar-kernels">quasar-kernels</a> · <a href="../quasar-theory">quasar-theory</a>
+</p>
 
 Quasar-eGPU 是面向 Apple Silicon Mac 雷电 / USB4 外接 AMD 显卡的用户态驱动覆盖层、传输层与零拷贝 Metal DMA 桥接库，基于 [tinygrad](https://github.com/tinygrad/tinygrad) 与 TinyGPU 构建。实测硬件为 **Apple M5 Ultra（256 GiB，macOS）** 通过雷电 5（USB4 v2，80 Gb/s）PCIe 显卡坞外接 **AMD Radeon AI PRO R9700 32 GiB（`gfx1201`，PCI `1002:7551`）**，不依赖 macOS 官方 AMD 外接显卡驱动或 ROCm。
 
@@ -18,6 +25,12 @@ Quasar-eGPU 是面向 Apple Silicon Mac 雷电 / USB4 外接 AMD 显卡的用户
 - **R9700 SMU v14 计算档与实时遥测（[`bench/smu_telemetry.py`](bench/smu_telemetry.py)）：** 禁用 `ATHUB_MMHUB_PG` 休眠与 `AllowGfxOff`，开启 `WORKLOAD_PPLIB_COMPUTE_BIT` 与 `UCLK`/`FCLK` 硬下限，支持通过 `TABLE_SMU_METRICS = 5` 读取实时频率、功耗（`300 W` PPT）、核心/热点/显存/供电温度与风扇转速（[实卡遥测样本](results/smu14-live-telemetry.json)）。
 
 ### 2. DMA 分配性能与零拷贝 Metal 共享页
+
+<p align="center">
+  <img src="docs/assets/egpu_benchmarks.png" alt="Quasar-eGPU 传输层、DMA 分配与零拷贝 Metal 共享页性能对比" width="96%">
+  <br>
+  <sub>实测平台：Apple M5 Ultra（256 GiB）+ 雷电 5 AMD R9700（1002:7551）；图 B 基于本机 RAM BAR 模拟后端测得。</sub>
+</p>
 
 以下数据实测于 Apple M5 Ultra（256 GiB、16 KiB 主机页），对接已安装的签名版 `org.tinygrad.tinygpu.driver2` v1 服务：
 
