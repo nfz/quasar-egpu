@@ -6,7 +6,7 @@
 </p>
 
 <p align="center">
-  <a href="README.md">English</a> · <b>简体中文</b> · <a href="../quasar">quasar</a> · <a href="../quasar-kernels">quasar-kernels</a> · <a href="../quasar-theory">quasar-theory</a>
+  <a href="README.md">English</a> · <b>简体中文</b> · <a href="https://github.com/nfz/quasar">quasar</a> · <a href="https://github.com/nfz/quasar-kernels">quasar-kernels</a> · <a href="https://github.com/nfz/quasar-theory">quasar-theory</a>
 </p>
 
 Quasar-eGPU 是面向 Apple Silicon Mac 雷电 / USB4 外接 AMD 显卡的用户态驱动覆盖层、传输层与零拷贝 Metal DMA 桥接库，基于 [tinygrad](https://github.com/tinygrad/tinygrad) 与 TinyGPU 构建。实测硬件为 **Apple M5 Ultra（256 GiB，macOS）** 通过雷电 5（USB4 v2，80 Gb/s）PCIe 显卡坞外接 **AMD Radeon AI PRO R9700 32 GiB（`gfx1201`，PCI `1002:7551`）**，不依赖 macOS 官方 AMD 外接显卡驱动或 ROCm。
@@ -69,7 +69,7 @@ Quasar-eGPU 是面向 Apple Silicon Mac 雷电 / USB4 外接 AMD 显卡的用户
 所有离线回归测试均使用本地 RAM BAR 模拟后端与故障注入，不接触真实外接显卡：
 
 ```sh
-git clone https://github.com/quasar-org/quasar-egpu.git
+git clone https://github.com/nfz/quasar-egpu.git
 cd quasar-egpu
 
 # 指定参考 tinygrad 仓库路径（参考提交 33cd373ad35371ccb483c9645d0c0637a04debc2）
@@ -134,10 +134,10 @@ quasar-egpu/
 
 | 仓库 | 内容 |
 | --- | --- |
-| [`quasar`](../quasar) | 异构双卡 PD 分离大模型推理引擎（Apple M5 Metal 4.0 + AMD R9700 雷电 5 显卡坞、OpenAI `/v1`、Web 控制台）。 |
+| [`quasar`](https://github.com/nfz/quasar) | 异构双卡 PD 分离大模型推理引擎（Apple M5 Metal 4.0 + AMD R9700 雷电 5 显卡坞、OpenAI `/v1`、Web 控制台）。 |
 | [`quasar-egpu`](README_CN.md) *（本仓库）* | Apple Silicon 雷电 5 AMD eGPU 驱动覆盖层、软恢复、SMU v14 遥测与零拷贝 Metal DMA 桥接。 |
-| [`quasar-kernels`](../quasar-kernels) | 独立的 61 核 WGP 模式 RDNA4（`gfx1201`）HIP 核函数库、LLVM `#204254` Bank 冲突消除器与离线 ISA 审计器。 |
-| [`quasar-theory`](../quasar-theory) | 数学下界分析、Lean 4 形式化证明（35 条定理，0 sorry）与纯 CPU 数值实验。 |
+| [`quasar-kernels`](https://github.com/nfz/quasar-kernels) | 独立的 61 核 WGP 模式 RDNA4（`gfx1201`）HIP 核函数库、LLVM `#204254` Bank 冲突消除器与离线 ISA 审计器。 |
+| [`quasar-theory`](https://github.com/nfz/quasar-theory) | 数学下界分析、Lean 4 形式化证明（35 条定理，0 sorry）与纯 CPU 数值实验。 |
 
 ## 致谢
 

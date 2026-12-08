@@ -6,7 +6,7 @@
 </p>
 
 <p align="center">
-  <b>English</b> · <a href="README_CN.md">简体中文</a> · <a href="../quasar">quasar</a> · <a href="../quasar-kernels">quasar-kernels</a> · <a href="../quasar-theory">quasar-theory</a>
+  <b>English</b> · <a href="README_CN.md">简体中文</a> · <a href="https://github.com/nfz/quasar">quasar</a> · <a href="https://github.com/nfz/quasar-kernels">quasar-kernels</a> · <a href="https://github.com/nfz/quasar-theory">quasar-theory</a>
 </p>
 
 Quasar-eGPU is a user-space AMD eGPU driver overlay, transport layer, and zero-copy Metal DMA bridge for Apple Silicon Macs over Thunderbolt / USB4, built on top of [tinygrad](https://github.com/tinygrad/tinygrad) and TinyGPU. It was developed and tested on an **Apple M5 Ultra (256 GiB, macOS)** connected to an **AMD Radeon AI PRO R9700 32 GiB (`gfx1201`, PCI `1002:7551`)** in a Thunderbolt 5 PCIe enclosure (USB4 v2, 80 Gb/s), without official macOS AMD eGPU drivers or ROCm.
@@ -69,7 +69,7 @@ Measured between two local processes against the new server's RAM BAR backend (v
 All unit tests run offline using the local RAM BAR backend and fault injection—no eGPU hardware is touched:
 
 ```sh
-git clone https://github.com/quasar-org/quasar-egpu.git
+git clone https://github.com/nfz/quasar-egpu.git
 cd quasar-egpu
 
 # Point to a local tinygrad checkout (reference commit 33cd373ad35371ccb483c9645d0c0637a04debc2)
@@ -134,10 +134,10 @@ quasar-egpu/
 
 | Repository | Scope |
 | --- | --- |
-| [`quasar`](../quasar) | Dual-GPU PD-disaggregated LLM serving engine (Apple M5 Metal 4.0 + AMD R9700 TB5 eGPU, OpenAI `/v1`, web console). |
+| [`quasar`](https://github.com/nfz/quasar) | Dual-GPU PD-disaggregated LLM serving engine (Apple M5 Metal 4.0 + AMD R9700 TB5 eGPU, OpenAI `/v1`, web console). |
 | [`quasar-egpu`](README.md) *(this repo)* | Apple Silicon Thunderbolt 5 AMD eGPU driver overlay, soft recovery, SMU v14 telemetry, and zero-copy Metal DMA bridge. |
-| [`quasar-kernels`](../quasar-kernels) | Standalone 61-kernel WGP-mode RDNA4 (`gfx1201`) HIP library, LLVM `#204254` bank-conflict pass, and offline ISA checker. |
-| [`quasar-theory`](../quasar-theory) | Mathematical bounds, Lean 4 proofs (`35` theorems, `0 sorry`), and CPU-reproducible numerical audits. |
+| [`quasar-kernels`](https://github.com/nfz/quasar-kernels) | Standalone 61-kernel WGP-mode RDNA4 (`gfx1201`) HIP library, LLVM `#204254` bank-conflict pass, and offline ISA checker. |
+| [`quasar-theory`](https://github.com/nfz/quasar-theory) | Mathematical bounds, Lean 4 proofs (`35` theorems, `0 sorry`), and CPU-reproducible numerical audits. |
 
 ## Credits
 
