@@ -1,0 +1,2046 @@
+diff --git a/extra/usbgpu/tbgpu/installer/Shared/TinyGPUApp.swift b/extra/usbgpu/tbgpu/installer/Shared/TinyGPUApp.swift
+index 40573da..ca5b545 100644
+--- a/extra/usbgpu/tbgpu/installer/Shared/TinyGPUApp.swift
++++ b/extra/usbgpu/tbgpu/installer/Shared/TinyGPUApp.swift
+@@ -5,14 +5,17 @@ private let dextID = "org.tinygrad.tinygpu.driver2"
+ @main
+ struct TinyGPUApp: App {
+   private static var runner: TinyGPUCLIRunner?  // prevent dealloc before callback
+-  @State private var text = ""
++  private let text: String
+   @NSApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
+ 
+   init() {
+-    guard CommandLine.arguments.count > 1 else { return }
+-    Self.runner = TinyGPUCLIRunner(dextID)
+-    Self.runner?.run(args: CommandLine.arguments) { exit($0.rawValue) }
+-    dispatchMain()
++    if CommandLine.arguments.count > 1 {
++      Self.runner = TinyGPUCLIRunner(dextID)
++      Self.runner?.run(args: CommandLine.arguments) { exit($0.rawValue) }
++      dispatchMain()
++    }
++    let state = TinyGPUCLIRunner.queryDextState(dextID)
++    text = "TinyGPU - Remote PCI Device Server\n\n" + TinyGPUCLIRunner.statusText(state)
+   }
+ 
+   var body: some Scene {
+@@ -21,26 +24,10 @@ struct TinyGPUApp: App {
+         Text(text).font(.custom("Menlo", size: 11)).frame(maxWidth: .infinity, alignment: .leading).padding(8)
+       }
+       .frame(width: 500, height: 300).padding()
+-      .onAppear { setup() }
+     }
+     .commands { CommandGroup(replacing: .newItem) {} }
+   }
+ 
+-  func setup() {
+-    let bundlePath = Bundle.main.bundlePath
+-    guard bundlePath.hasPrefix("/Applications/") else {
+-      var error: NSDictionary?
+-      NSAppleScript(source: "do shell script \"mv '\(bundlePath)' '/Applications/'\" with administrator privileges")?.executeAndReturnError(&error)
+-      text = error == nil ? "Moved! Please reopen from /Applications/\n" : "Move TinyGPU to /Applications first.\n"
+-      return
+-    }
+-    let state = TinyGPUCLIRunner.queryDextState(dextID)
+-    if state == .unloaded || state == .activating {
+-      Self.runner = TinyGPUCLIRunner(dextID)
+-      Self.runner?.run(args: ["", "install"]) { _ in }
+-    }
+-    text = "TinyGPU - Remote PCI Device Server\n\n" + TinyGPUCLIRunner.statusText(state)
+-  }
+ }
+ 
+ class AppDelegate: NSObject, NSApplicationDelegate {
+diff --git a/extra/usbgpu/tbgpu/installer/Shared/TinyGPUCLIRunner.swift b/extra/usbgpu/tbgpu/installer/Shared/TinyGPUCLIRunner.swift
+index c1bb179..23fe1d6 100644
+--- a/extra/usbgpu/tbgpu/installer/Shared/TinyGPUCLIRunner.swift
++++ b/extra/usbgpu/tbgpu/installer/Shared/TinyGPUCLIRunner.swift
+@@ -62,16 +62,16 @@ final class TinyGPUCLIRunner: NSObject, OSSystemExtensionRequestDelegate {
+       isInstall = false
+       submitRequest(activate: false)
+     case "server":
+-      guard args.count > 2 else { print("Error: server requires socket path\n"); return usage() }
++      guard args.count == 3 else { print("Pass one Unix socket path."); return usage() }
+       done(run_server(args[2]) == 0 ? .ok : .failed)
+     case "help", "-h", "--help":
+-      usage(); done(.ok)
++      usage(.ok)
+     default:
+       print("Unknown command: \(args[1])\n"); usage()
+     }
+   }
+ 
+-  private func usage() {
++  private func usage(_ result: TinyGPUCLIExit = .usage) {
+     print("""
+       Usage: TinyGPU <command>
+         status     Show extension status
+@@ -79,7 +79,7 @@ final class TinyGPUCLIRunner: NSObject, OSSystemExtensionRequestDelegate {
+         uninstall  Remove the driver extension
+         server <path>  Start server on Unix socket
+       """)
+-    done?(.usage)
++    done?(result)
+   }
+ 
+   private func submitRequest(activate: Bool) {
+diff --git a/extra/usbgpu/tbgpu/installer/Shared/ring.h b/extra/usbgpu/tbgpu/installer/Shared/ring.h
+new file mode 100644
+index 0000000..690ab2f
+--- /dev/null
++++ b/extra/usbgpu/tbgpu/installer/Shared/ring.h
+@@ -0,0 +1,84 @@
++#ifndef TINYGPU_RING_H
++#define TINYGPU_RING_H
++#include <errno.h>
++#include <os/os_sync_wait_on_address.h>
++#include <stdatomic.h>
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++#include <time.h>
++#include <unistd.h>
++
++#define TG_RING_ABI 1u
++#define TG_RING_MAGIC 0x54475231u
++#define TG_RING_CAPACITY 256u
++#define TG_WINDOW_OFFSET 65536u
++#define TG_WINDOW_SIZE (64u << 20)
++#define TG_MAPPING_SIZE (TG_WINDOW_OFFSET + TG_WINDOW_SIZE)
++#define TG_POLL_MAX 65536u
++
++enum tg_opcode { TG_READ = 1, TG_WRITE, TG_POLL, TG_WINDOW_TO_BAR, TG_BAR_TO_WINDOW };
++typedef struct {
++  uint32_t op, bar;
++  uint64_t offset, value, mask, window_offset;
++  uint32_t width, limit;
++  int32_t status;
++  uint32_t reserved;
++} tg_op;
++
++typedef struct {
++  uint32_t magic, abi;
++  _Alignas(128) _Atomic uint32_t head;
++  _Atomic uint32_t producer_sleeping;
++  _Alignas(128) _Atomic uint32_t tail;
++  _Atomic uint32_t consumer_sleeping;
++  _Atomic uint32_t closed;
++  _Alignas(128) tg_op slots[TG_RING_CAPACITY];
++} tg_ring;
++_Static_assert(sizeof(tg_op) == 56, "ring ABI");
++_Static_assert(sizeof(tg_ring) <= TG_WINDOW_OFFSET, "ring layout");
++_Static_assert(ATOMIC_INT_LOCK_FREE == 2, "interprocess ring requires lock-free atomics");
++
++static inline void tg_pause(void) {
++#if defined(__aarch64__)
++  __asm__ volatile("yield");
++#elif defined(__x86_64__)
++  __asm__ volatile("pause");
++#endif
++}
++// Track a bounded active interval in time. The cost of a fixed count of YIELD
++// instructions varies between Apple cores; a too-short interval parks both
++// sides on every small request. A long idle settles at the minimum budget.
++static inline bool tg_spin_changed(_Atomic uint32_t *word, uint32_t old, uint32_t *budget_us) {
++  if (atomic_load_explicit(word, memory_order_acquire) != old) return true;
++  uint64_t until = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + 1000ull * *budget_us;
++  do {
++    for (unsigned i = 0; i < 32; ++i) {
++      if (atomic_load_explicit(word, memory_order_acquire) != old) {
++        if (*budget_us < 64) *budget_us += 4;
++        return true;
++      }
++      tg_pause();
++    }
++  } while (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) < until);
++  if (*budget_us > 8) *budget_us /= 2;
++  return false;
++}
++static inline void tg_wait(_Atomic uint32_t *word, uint32_t value, uint64_t ns) {
++  if (__builtin_available(macOS 14.4, *)) {
++    os_sync_wait_on_address_with_timeout(word, value, sizeof(*word), OS_SYNC_WAIT_ON_ADDRESS_SHARED,
++                                         OS_CLOCK_MACH_ABSOLUTE_TIME, ns);
++  } else {
++    struct timespec short_sleep = {.tv_nsec = 100000};
++    nanosleep(&short_sleep, NULL);
++  }
++}
++static inline void tg_wake(_Atomic uint32_t *word) {
++  if (__builtin_available(macOS 14.4, *))
++    os_sync_wake_by_address_any(word, sizeof(*word), OS_SYNC_WAKE_BY_ADDRESS_SHARED);
++}
++
++// Single producer per mapping. Return values are errno codes. On transport error
++// close the connection; submitted writes might already have reached the device.
++int tg_ring_submit(void *mapping, tg_op *ops, uint32_t count);
++#endif
+diff --git a/extra/usbgpu/tbgpu/installer/Shared/ring_client.c b/extra/usbgpu/tbgpu/installer/Shared/ring_client.c
+new file mode 100644
+index 0000000..d7e65f7
+--- /dev/null
++++ b/extra/usbgpu/tbgpu/installer/Shared/ring_client.c
+@@ -0,0 +1,35 @@
++#include "ring.h"
++
++// The caller serializes all uses of this mapping, including its bulk window.
++int tg_ring_submit(void *mapping, tg_op *ops, uint32_t count) {
++  tg_ring *ring = mapping;
++  if (!ring || !ops || !count || count > TG_RING_CAPACITY) return EINVAL;
++  if (ring->magic != TG_RING_MAGIC || ring->abi != TG_RING_ABI) return EPROTO;
++  if (atomic_load(&ring->closed)) return ECONNRESET;
++  uint32_t head = atomic_load(&ring->head);
++  if (atomic_load(&ring->tail) != head) return EBUSY;
++  for (uint32_t i = 0; i < count; ++i) ring->slots[(head + i) % TG_RING_CAPACITY] = ops[i];
++  uint32_t target = head + count;
++  atomic_store(&ring->head, target);
++  if (atomic_load(&ring->consumer_sleeping)) tg_wake(&ring->head);
++
++  static _Thread_local uint32_t spin_us = 16;
++  tg_spin_changed(&ring->tail, head, &spin_us);
++  if (atomic_load(&ring->tail) != target) {
++    uint64_t start = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
++    atomic_store(&ring->producer_sleeping, 1);
++    uint32_t tail;
++    while ((tail = atomic_load(&ring->tail)) != target) {
++      if (atomic_load(&ring->closed) || clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - start >= 30000000000ULL) {
++        int err = atomic_load(&ring->closed) ? ECONNRESET : ETIMEDOUT;
++        atomic_store(&ring->closed, 1);
++        atomic_store(&ring->producer_sleeping, 0);
++        return err;
++      }
++      tg_wait(&ring->tail, tail, 50000000);
++    }
++    atomic_store(&ring->producer_sleeping, 0);
++  }
++  for (uint32_t i = 0; i < count; ++i) ops[i] = ring->slots[(head + i) % TG_RING_CAPACITY];
++  return 0;
++}
+diff --git a/extra/usbgpu/tbgpu/installer/Shared/server.c b/extra/usbgpu/tbgpu/installer/Shared/server.c
+index c8466e0..141a3b1 100644
+--- a/extra/usbgpu/tbgpu/installer/Shared/server.c
++++ b/extra/usbgpu/tbgpu/installer/Shared/server.c
+@@ -1,285 +1,478 @@
++#include <CoreFoundation/CoreFoundation.h>
++#include <IOKit/IOKitLib.h>
++#include <IOKit/IOMapTypes.h>
++#include <IOKit/IOMessage.h>
++#include <IOKit/pwr_mgt/IOPMLib.h>
++#include <dispatch/dispatch.h>
++#include <fcntl.h>
++#include <mach/mach.h>
++#include <pthread.h>
++#include <stdbool.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+-#include <stdint.h>
+ #include <string.h>
+-#include <unistd.h>
++#include <sys/mman.h>
+ #include <sys/socket.h>
++#include <sys/stat.h>
+ #include <sys/un.h>
+-#include <sys/mman.h>
+-#include <fcntl.h>
+-#include <errno.h>
+-#include <dispatch/dispatch.h>
+-#include <CoreFoundation/CoreFoundation.h>
+-#include <IOKit/IOKitLib.h>
+-#include <IOKit/IOMessage.h>
+-#include <mach/mach.h>
+ 
+-// Protocol
++#include "ring.h"
++#include "tinygpu_dma_server.h"
+ 
+ enum {
+-  CMD_PROBE = 0,          // probe devices, returns count
+-  CMD_MAP_BAR = 1,        // map PCI BAR, returns size
+-  CMD_MAP_SYSMEM_FD = 2,  // alloc DMA memory, returns fd via SCM_RIGHTS
+-  CMD_CFG_READ = 3,       // read PCI config space
+-  CMD_CFG_WRITE = 4,      // write PCI config space
+-  CMD_RESET = 5,          // reset device
+-  CMD_MMIO_READ = 6,      // bulk read from BAR
+-  CMD_MMIO_WRITE = 7,     // bulk write to BAR
+-  CMD_MAP_SYSMEM = 8,     // map system memory
+-  CMD_SYSMEM_READ = 9,    // bulk read from system memory
+-  CMD_SYSMEM_WRITE = 10,  // bulk write to system memory
+-  CMD_RESIZE_BAR = 11,    // resize bar (noop)
+-  RESP_OK = 0, RESP_ERR = 1,
++  CMD_MAP_BAR = 1, CMD_MAP_SYSMEM_FD = 2, CMD_CFG_READ = 3, CMD_CFG_WRITE = 4,
++  CMD_RESET = 5, CMD_MMIO_READ = 6, CMD_MMIO_WRITE = 7, CMD_RESIZE_BAR = 11,
++  CMD_RING_OPEN = 12, CMD_MAP_DMA_V2 = 13, CMD_UNMAP_DMA = 14, CMD_CAPS = 15, CMD_FINISH_DMA = 16,
+ };
+-
+ typedef struct { uint8_t cmd; uint32_t dev_id, bar; uint64_t arg0, arg1, arg2; } __attribute__((packed)) request_t;
+ typedef struct { uint8_t status; uint64_t resp0, resp1; } __attribute__((packed)) response_t;
+-
+-// Constants and state
+-
+-#define BULK_BUF_SIZE (64 << 20)
+-#define MAX_BARS 6
+-#define MAX_SYSMEM 128
+-
+-static uint8_t g_bulk_buf[BULK_BUF_SIZE];
+-static io_connect_t g_conn = IO_OBJECT_NULL;
+-static int g_client_active = 0;
+-
+-static struct { mach_vm_address_t addr; mach_vm_size_t size; } g_bars[MAX_BARS];
+-static struct { mach_vm_address_t addr; mach_vm_size_t size; int shm_fd; char shm_name[32]; } g_sysmem[MAX_SYSMEM];
+-static int g_sysmem_count = 0;
+-
+-// Utilities
+-
+-static void recvall(int fd, void *buf, size_t len) {
+-  for (size_t off = 0; off < len; ) {
+-    ssize_t r = recv(fd, (uint8_t*)buf + off, len - off, 0);
+-    if (r <= 0) break;
+-    off += r;
++_Static_assert(sizeof(request_t) == 33 && sizeof(response_t) == 17, "socket ABI");
++
++typedef struct {
++  mach_vm_address_t addr;
++  mach_vm_size_t size;
++  bool vram, wc;
++} bar_mapping;
++typedef struct {
++  int fd;
++  bool mock;
++  io_connect_t conn;
++  io_object_t notification;
++  IONotificationPortRef port;
++  dispatch_queue_t notify_queue;
++  IOPMAssertionID assertion;
++  pthread_mutex_t device_lock;
++  _Atomic bool stopping;
++  tg_ring *ring;
++  pthread_t worker;
++  bar_mapping bars[6];
++  uint8_t config[4096]; // RAM backend only.
++  void *scratch;
++} session;
++
++static bool read_exact(int fd, void *buf, size_t len) {
++  uint8_t *p = buf;
++  while (len) {
++    ssize_t n = recv(fd, p, len, 0);
++    if (n < 0 && errno == EINTR) continue;
++    if (n <= 0) return false;
++    p += n;
++    len -= (size_t)n;
+   }
++  return true;
+ }
+-
+-// MMIO requires 32-bit aligned volatile accesses
+-static void mmio_copy(void *dst, void *src, size_t len) {
+-  volatile uint32_t *d = dst, *s = src;
+-  for (size_t i = 0; i < len / 4; i++) d[i] = s[i];
+-  for (size_t i = len & ~3; i < len; i++) ((volatile uint8_t*)dst)[i] = ((volatile uint8_t*)src)[i];
+-}
+-
+-static int send_response(int fd, response_t *resp, int send_fd) {
+-  char cmsgbuf[CMSG_SPACE(sizeof(int))];
+-  struct iovec iov = {resp, sizeof(*resp)};
+-  struct msghdr msg = {.msg_iov = &iov, .msg_iovlen = 1};
+-
+-  if (send_fd >= 0) {
+-    msg.msg_control = cmsgbuf;
+-    msg.msg_controllen = sizeof(cmsgbuf);
+-    struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
+-    *cmsg = (struct cmsghdr){.cmsg_level = SOL_SOCKET, .cmsg_type = SCM_RIGHTS, .cmsg_len = CMSG_LEN(sizeof(int))};
+-    memcpy(CMSG_DATA(cmsg), &send_fd, sizeof(int));
++static bool write_exact(int fd, const void *buf, size_t len) {
++  const uint8_t *p = buf;
++  while (len) {
++    ssize_t n = send(fd, p, len, 0);
++    if (n < 0 && errno == EINTR) continue;
++    if (n <= 0) return false;
++    p += n;
++    len -= (size_t)n;
+   }
+-  return sendmsg(fd, &msg, 0) > 0 ? 0 : -1;
++  return true;
+ }
+-
+-static void send_error(int fd, const char *msg) {
+-  response_t resp = {.status = RESP_ERR, .resp0 = strlen(msg)};
+-  send_response(fd, &resp, -1);
+-  send(fd, msg, strlen(msg), 0);
++static bool respond(int fd, response_t r, int pass_fd) {
++  if (pass_fd < 0) return write_exact(fd, &r, sizeof(r));
++  union { struct cmsghdr align; char bytes[CMSG_SPACE(sizeof(int))]; } control = {0};
++  struct iovec iov = {&r, sizeof(r)};
++  struct msghdr msg = {.msg_iov = &iov, .msg_iovlen = 1, .msg_control = control.bytes,
++                       .msg_controllen = sizeof(control.bytes)};
++  struct cmsghdr *c = CMSG_FIRSTHDR(&msg);
++  c->cmsg_level = SOL_SOCKET;
++  c->cmsg_type = SCM_RIGHTS;
++  c->cmsg_len = CMSG_LEN(sizeof(int));
++  memcpy(CMSG_DATA(c), &pass_fd, sizeof(pass_fd));
++  ssize_t n;
++  do n = sendmsg(fd, &msg, 0); while (n < 0 && errno == EINTR);
++  return n > 0 && write_exact(fd, (uint8_t *)&r + n, sizeof(r) - (size_t)n);
+ }
+ 
+-// Driver interface
+-
+-static void on_disconnect(void *refcon, io_service_t svc, uint32_t msg, void *arg) {
+-  if (msg == kIOMessageServiceIsTerminated) _exit(0);
++static void on_disconnect(void *ref, io_service_t svc, uint32_t msg, void *arg) {
++  (void)svc; (void)arg;
++  if (msg == kIOMessageServiceIsTerminated) {
++    session *s = ref;
++    atomic_store(&s->stopping, true);
++    shutdown(s->fd, SHUT_RDWR);
++  }
+ }
+-
+-static io_connect_t open_tinygpu(void) {
+-  static io_object_t notif;
++static bool open_device(session *s) {
++  if (s->mock) {
++    uint32_t id = 0x75501002, bar0 = 0x0c;
++    memcpy(s->config, &id, sizeof(id));
++    memcpy(s->config + 0x10, &bar0, sizeof(bar0));
++    return true;
++  }
++  if (IOPMAssertionCreateWithName(kIOPMAssertionTypePreventUserIdleSystemSleep, kIOPMAssertionLevelOn,
++                                  CFSTR("Active TinyGPU client"), &s->assertion) != kIOReturnSuccess) return false;
+   io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceNameMatching("tinygpu"));
+-  if (!svc) return IO_OBJECT_NULL;
+-
+-  if (!notif) {
+-    IONotificationPortRef port = IONotificationPortCreate(kIOMainPortDefault);
+-    IONotificationPortSetDispatchQueue(port, dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_HIGH, 0));
+-    IOServiceAddInterestNotification(port, svc, kIOGeneralInterest, on_disconnect, NULL, &notif);
++  if (!svc) return false;
++  s->notify_queue = dispatch_queue_create("org.tinygrad.tinygpu.disconnect", DISPATCH_QUEUE_SERIAL);
++  s->port = IONotificationPortCreate(kIOMainPortDefault);
++  kern_return_t kr = kIOReturnNoResources;
++  if (s->port && s->notify_queue) {
++    IONotificationPortSetDispatchQueue(s->port, s->notify_queue);
++    kr = IOServiceAddInterestNotification(s->port, svc, kIOGeneralInterest, on_disconnect, s, &s->notification);
++    if (kr == KERN_SUCCESS) kr = IOServiceOpen(svc, mach_task_self(), 0, &s->conn);
+   }
+-
+-  io_connect_t conn;
+-  kern_return_t kr = IOServiceOpen(svc, mach_task_self(), 0, &conn);
+   IOObjectRelease(svc);
+-  return kr == KERN_SUCCESS ? conn : IO_OBJECT_NULL;
++  return kr == KERN_SUCCESS;
+ }
+ 
+-static int dext_rpc(uint32_t sel, uint64_t *in, uint32_t in_cnt, uint64_t *out_val) {
+-  uint64_t out[2];
+-  uint32_t out_cnt = 2;
+-  if (IOConnectCallMethod(g_conn, sel, in, in_cnt, NULL, 0, out, &out_cnt, NULL, NULL) != KERN_SUCCESS) return -1;
+-  if (out_val) *out_val = out[0];
+-  return 0;
++static int cfg(session *s, bool write, uint64_t offset, uint64_t width, uint64_t *value) {
++  if ((width != 1 && width != 2 && width != 4) || offset % width || offset > 4096 - width) return EINVAL;
++  if (s->mock) {
++    if (write) memcpy(s->config + offset, value, width);
++    else { *value = 0; memcpy(value, s->config + offset, width); }
++    return 0;
++  }
++  uint64_t in[] = {offset, width, *value};
++  uint32_t count = 1;
++  return IOConnectCallScalarMethod(s->conn, write ? 1 : 0, in, write ? 3 : 2,
++                                   write ? NULL : value, write ? NULL : &count) == KERN_SUCCESS ? 0 : EIO;
+ }
+ 
+-static int map_bar(uint32_t bar, response_t *resp) {
+-  if (bar >= MAX_BARS) return -1;
+-  if (!g_bars[bar].addr && IOConnectMapMemory64(g_conn, bar, mach_task_self(), &g_bars[bar].addr, &g_bars[bar].size, kIOMapAnywhere)) return -1;
+-  resp->resp0 = g_bars[bar].addr;
+-  resp->resp1 = g_bars[bar].size;
++static int map_bar(session *s, uint32_t index, response_t *response) {
++  if (index >= 6) return EINVAL;
++  bar_mapping *bar = &s->bars[index];
++  if (!bar->addr) {
++    uint64_t attributes = 0, id = 0;
++    bool vram = index == 0 && !cfg(s, false, 0, 4, &id) &&
++                (id == 0x75501002 || id == 0x75511002) &&
++                !cfg(s, false, 0x10, 4, &attributes) && (attributes & 9) == 8;
++    if (s->mock) {
++      if (index != 0 && index != 2 && index != 5) return ENODEV;
++      size_t size = index == 0 ? TG_WINDOW_SIZE : 65536;
++      void *ptr = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
++      if (ptr == MAP_FAILED) return errno;
++      *bar = (bar_mapping){(mach_vm_address_t)ptr, size, vram, vram};
++    } else {
++      bool wc = vram;
++      IOOptionBits policy = wc ? kIOMapWriteCombineCache : kIOMapInhibitCache;
++      mach_vm_address_t addr = 0;
++      mach_vm_size_t size = 0;
++      kern_return_t kr = IOConnectMapMemory64(s->conn, index, mach_task_self(), &addr, &size, kIOMapAnywhere | policy);
++      // A rejected WC request must not select the wide-write fast path.
++      if (kr != KERN_SUCCESS && vram) {
++        wc = false;
++        addr = size = 0;
++        fprintf(stderr, "BAR0 WC mapping refused (%#x), retrying inhibited\n", kr);
++        kr = IOConnectMapMemory64(s->conn, index, mach_task_self(), &addr, &size, kIOMapAnywhere | kIOMapInhibitCache);
++      }
++      if (kr != KERN_SUCCESS) return EIO;
++      *bar = (bar_mapping){addr, size, vram, wc};
++    }
++  }
++  response->resp0 = bar->addr; // historical wire value, usable only in the server.
++  response->resp1 = bar->size;
+   return 0;
+ }
+-
+-static int map_sysmem_fd(uint64_t size, int contiguous, response_t *resp, int *out_fd) {
+-  if (g_sysmem_count >= MAX_SYSMEM) return -1;
+-  int idx = g_sysmem_count;
+-  int fd = -1;
+-  void *ptr = MAP_FAILED;
+-  char shm_name[32];
+-
+-  // page-align, min 16KB for IOMemoryDescriptor
+-  size_t alloc_sz = (size + 0xfff) & ~0xfff;
+-  if (alloc_sz < 0x4000) alloc_sz = 0x4000;
+-
+-  snprintf(shm_name, sizeof(shm_name), "/tinygpu_%d", idx);
+-  shm_unlink(shm_name);
+-  if ((fd = shm_open(shm_name, O_CREAT | O_RDWR, 0600)) < 0) goto fail;
+-  if (ftruncate(fd, alloc_sz) < 0) goto fail;
+-  if ((ptr = mmap(NULL, alloc_sz, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0)) == MAP_FAILED) goto fail;
+-
+-  // PrepareDMA writes physical addresses to output buffer, copy to shared mem
+-  uint8_t paddr_buf[8192] = {0};
+-  size_t out_sz = sizeof(paddr_buf);
+-  if (IOConnectCallStructMethod(g_conn, 3, ptr, alloc_sz, paddr_buf, &out_sz) != KERN_SUCCESS) goto fail;
+-  memcpy(ptr, paddr_buf, out_sz);
+-
+-  g_sysmem[idx] = (typeof(g_sysmem[idx])){.addr = (mach_vm_address_t)ptr, .size = alloc_sz, .shm_fd = fd};
+-  strncpy(g_sysmem[idx].shm_name, shm_name, sizeof(g_sysmem[idx].shm_name));
+-  g_sysmem_count++;
+-
+-  *resp = (response_t){.resp0 = alloc_sz, .resp1 = idx};
+-  *out_fd = fd;
+-  return 0;
+-
+-fail:
+-  if (ptr != MAP_FAILED) munmap(ptr, alloc_sz);
+-  if (fd >= 0) close(fd);
+-  shm_unlink(shm_name);
+-  return -1;
++static void io_barrier(void) {
++#if defined(__aarch64__)
++  __asm__ volatile("dmb sy" ::: "memory");
++#else
++  atomic_thread_fence(memory_order_seq_cst);
++#endif
+ }
+-
+-static int validate_bar(uint8_t bar, uint64_t off, uint64_t sz) {
+-  return (bar < MAX_BARS && g_bars[bar].addr && off + sz <= g_bars[bar].size && sz <= BULK_BUF_SIZE) ? 0 : -1;
++static void write_vram(volatile uint8_t *dst, const uint8_t *src, size_t len) {
++  while (len && ((uintptr_t)dst & 15)) { *dst++ = *src++; --len; }
++#if defined(__aarch64__)
++  while (len >= 32) {
++    __asm__ volatile("ldp q0, q1, [%0]\n\tstp q0, q1, [%1]" ::
++                     "r"(src), "r"(dst) : "v0", "v1", "memory");
++    src += 32;
++    dst += 32;
++    len -= 32;
++  }
++#endif
++  while (len >= 4) {
++    uint32_t x;
++    memcpy(&x, src, 4);
++    *(volatile uint32_t *)dst = x;
++    src += 4; dst += 4; len -= 4;
++  }
++  while (len--) *dst++ = *src++;
+ }
+-
+-static void cleanup(void) {
+-  for (int i = 0; i < MAX_BARS; i++)
+-    if (g_bars[i].addr) { IOConnectUnmapMemory64(g_conn, i, mach_task_self(), g_bars[i].addr); g_bars[i].addr = 0; }
+-
+-  for (int i = 0; i < g_sysmem_count; i++) {
+-    munmap((void*)g_sysmem[i].addr, g_sysmem[i].size);
+-    close(g_sysmem[i].shm_fd);
+-    shm_unlink(g_sysmem[i].shm_name);
++static int check_region(session *s, uint32_t index, uint64_t off, uint64_t n) {
++  if (index >= 6 || n > TG_WINDOW_SIZE) return EINVAL;
++  bar_mapping *b = &s->bars[index];
++  if (!b->addr || off > b->size || n > b->size - off) return ERANGE;
++  if (!b->vram && ((off | n) & 3)) return EINVAL;
++  if (index == 2 && n == 8 && (off & 7)) return EINVAL;
++  return 0;
++}
++// For registers the access width is always 32 bits, except the naturally
++// aligned 64-bit AQL doorbell transaction on BAR2. Wide stores are VRAM-only.
++static int bar_copy(session *s, uint32_t index, uint64_t off, uint8_t *host, uint32_t n, bool write) {
++  int err = check_region(s, index, off, n);
++  if (err) return err;
++  bar_mapping *b = &s->bars[index];
++  volatile uint8_t *dev = (volatile uint8_t *)(b->addr + off);
++  io_barrier();
++  if (write && b->wc) {
++    write_vram(dev, host, n);
++  } else if (index == 2 && n == 8 && !(off & 7)) {
++    uint64_t v;
++    if (write) { memcpy(&v, host, 8); *(volatile uint64_t *)dev = v; }
++    else { v = *(volatile uint64_t *)dev; memcpy(host, &v, 8); }
++  } else {
++    // Byte prologue/tail can only occur on a prefetchable VRAM mapping.
++    while (n && ((uintptr_t)dev & 3)) {
++      if (write) *dev++ = *host++; else *host++ = *dev++;
++      --n;
++    }
++    while (n >= 4) {
++      uint32_t v;
++      if (write) { memcpy(&v, host, 4); *(volatile uint32_t *)dev = v; }
++      else { v = *(volatile uint32_t *)dev; memcpy(host, &v, 4); }
++      dev += 4; host += 4; n -= 4;
++    }
++    while (n--) {
++      if (write) *dev++ = *host++; else *host++ = *dev++;
++    }
+   }
+-
+-  g_sysmem_count = 0;
+-  if (g_conn != IO_OBJECT_NULL) { IOServiceClose(g_conn); g_conn = IO_OBJECT_NULL; }
++  io_barrier();
++  return 0;
+ }
+-
+-static void handle_client(int fd) {
+-  int bufsize = BULK_BUF_SIZE;
+-  setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &bufsize, sizeof(bufsize));
+-  setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &bufsize, sizeof(bufsize));
+-  printf("client connected\n");
+-
+-  g_conn = open_tinygpu();
+-  if (g_conn == IO_OBJECT_NULL) {
+-    fprintf(stderr, "failed to connect to tinygpu driver\n");
+-    request_t req; recv(fd, &req, sizeof(req), 0);
+-    send_error(fd, "Driver not available. Check: System Report > PCI for GPU, System Settings > Privacy & Security.");
+-    return;
++static int execute(session *s, tg_op *op) {
++  if (atomic_load(&s->stopping)) return ENODEV;
++  if (op->op == TG_WINDOW_TO_BAR || op->op == TG_BAR_TO_WINDOW) {
++    if (op->window_offset > TG_WINDOW_SIZE || op->width > TG_WINDOW_SIZE - op->window_offset) return ERANGE;
++    uint8_t *host = (uint8_t *)s->ring + TG_WINDOW_OFFSET + op->window_offset;
++    return bar_copy(s, op->bar, op->offset, host, op->width, op->op == TG_WINDOW_TO_BAR);
+   }
+-
+-  request_t req;
+-  response_t resp;
+-  while (recv(fd, &req, sizeof(req), 0) == sizeof(req)) {
+-    resp = (response_t){0};
+-
+-    switch (req.cmd) {
+-    case CMD_MAP_BAR:
+-      resp.status = map_bar(req.bar, &resp) ? 1 : 0;
+-      break;
+-
+-    case CMD_MAP_SYSMEM_FD: {
+-      int shm_fd = -1;
+-      resp.status = map_sysmem_fd(req.arg0, (int)req.arg1, &resp, &shm_fd) ? 1 : 0;
+-      send_response(fd, &resp, shm_fd);
++  if (op->width != 4 && op->width != 8) return EINVAL;
++  if (op->op == TG_WRITE) return bar_copy(s, op->bar, op->offset, (uint8_t *)&op->value, op->width, true);
++  if (op->op != TG_READ && op->op != TG_POLL) return EINVAL;
++  uint64_t expected = op->value & op->mask;
++  uint32_t limit = op->op == TG_READ ? 1 : op->limit;
++  if (!limit || limit > TG_POLL_MAX) return EINVAL;
++  for (uint32_t i = 0; i < limit; ++i) {
++    if (atomic_load(&s->stopping)) return ENODEV;
++    op->value = 0;
++    int err = bar_copy(s, op->bar, op->offset, (uint8_t *)&op->value, op->width, false);
++    if (err || op->op == TG_READ || (op->value & op->mask) == expected) return err;
++  }
++  return ETIMEDOUT;
++}
++static void *consume(void *ref) {
++  session *s = ref;
++  tg_ring *r = s->ring;
++  uint32_t tail = 0, spin_us = 32;
++  pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
++  while (!atomic_load(&s->stopping) && !atomic_load(&r->closed)) {
++    uint32_t head = atomic_load_explicit(&r->head, memory_order_acquire);
++    if (tail == head) {
++      if (tg_spin_changed(&r->head, tail, &spin_us)) continue;
++      atomic_store(&r->consumer_sleeping, 1);
++      if (!atomic_load(&s->stopping) && atomic_load(&r->head) == tail) tg_wait(&r->head, tail, 1000000000);
++      atomic_store(&r->consumer_sleeping, 0);
+       continue;
+     }
+-
+-    case CMD_CFG_READ: {
+-      uint64_t in[2] = {req.arg0, req.arg1};
+-      resp.status = dext_rpc(0, in, 2, &resp.resp0) ? 1 : 0;
+-      break;
+-    }
+-
+-    case CMD_CFG_WRITE: {
+-      uint64_t in[3] = {req.arg0, req.arg1, req.arg2};
+-      resp.status = dext_rpc(1, in, 3, NULL) ? 1 : 0;
+-      break;
++    if (head - tail > TG_RING_CAPACITY) break;
++    pthread_mutex_lock(&s->device_lock);
++    while (tail != head && !atomic_load(&s->stopping)) {
++      tg_op *slot = &r->slots[tail % TG_RING_CAPACITY];
++      tg_op local = *slot;
++      local.status = execute(s, &local);
++      *slot = local;
++      ++tail;
+     }
++    pthread_mutex_unlock(&s->device_lock);
++    atomic_store(&r->tail, tail);
++    if (atomic_load(&r->producer_sleeping)) tg_wake(&r->tail);
++  }
++  atomic_store(&r->closed, 1);
++  tg_wake(&r->tail);
++  return NULL;
++}
+ 
+-    case CMD_RESIZE_BAR:
+-      break;
+-
+-    case CMD_RESET:
+-      resp.status = dext_rpc(2, NULL, 0, NULL) ? 1 : 0;
+-      break;
+-
+-    case CMD_MMIO_READ:
+-      if (validate_bar(req.bar, req.arg0, req.arg1)) { resp.status = 1; break; }
+-      mmio_copy(g_bulk_buf, (void*)(g_bars[req.bar].addr + req.arg0), req.arg1);
+-      resp.resp0 = req.arg1;
+-      send_response(fd, &resp, -1);
+-      send(fd, g_bulk_buf, req.arg1, 0);
+-      continue;
+-
+-    case CMD_MMIO_WRITE:
+-      recvall(fd, g_bulk_buf, req.arg1);
+-      if (!validate_bar(req.bar, req.arg0, req.arg1))
+-        mmio_copy((void*)(g_bars[req.bar].addr + req.arg0), g_bulk_buf, req.arg1);
+-      continue;
++static int open_ring(session *s) {
++  if (s->ring) { errno = EALREADY; return -1; }
++  char name[32];
++  snprintf(name, sizeof(name), "/tgq-%08x%08x", arc4random(), arc4random());
++  int fd = shm_open(name, O_RDWR | O_CREAT | O_EXCL, 0600);
++  if (fd < 0) return -1;
++  if (shm_unlink(name) || ftruncate(fd, TG_MAPPING_SIZE)) goto fail;
++  void *p = mmap(NULL, TG_MAPPING_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
++  if (p == MAP_FAILED) goto fail;
++  s->ring = p;
++  s->ring->abi = TG_RING_ABI;
++  s->ring->magic = TG_RING_MAGIC;
++  atomic_init(&s->ring->head, 0);
++  atomic_init(&s->ring->tail, 0);
++  atomic_init(&s->ring->consumer_sleeping, 0);
++  atomic_init(&s->ring->producer_sleeping, 0);
++  atomic_init(&s->ring->closed, 0);
++  if (!pthread_create(&s->worker, NULL, consume, s)) return fd;
++  munmap(p, TG_MAPPING_SIZE);
++  s->ring = NULL;
++fail:
++  close(fd);
++  return -1;
++}
+ 
+-    default:
+-      resp.status = 1;
++static bool serve_request(session *s, const request_t *q) {
++  response_t r = {0};
++  int pass_fd = -1;
++  tg_dma_allocation *dma = NULL;
++  uint64_t val = q->arg2;
++  int err = 0;
++  // Legacy posted writes have no reply. Invalid framing ends the session.
++  if (q->cmd == CMD_MMIO_READ || q->cmd == CMD_MMIO_WRITE) {
++    if (q->arg1 > TG_WINDOW_SIZE) {
++      if (q->cmd == CMD_MMIO_WRITE) return false;
++      return respond(s->fd, (response_t){.status = 1}, -1);
+     }
+-    send_response(fd, &resp, -1);
++    if (!s->scratch) s->scratch = malloc(TG_WINDOW_SIZE);
++    if (!s->scratch) return false;
++    if (q->cmd == CMD_MMIO_WRITE && !read_exact(s->fd, s->scratch, (size_t)q->arg1)) return false;
+   }
+ 
+-  printf("client disconnected\n");
+-  cleanup();
++  pthread_mutex_lock(&s->device_lock);
++  switch (q->cmd) {
++  case CMD_CAPS:
++    r.resp0 = TG_RING_ABI;
++    r.resp1 = 1 | (s->mock ? 4 : (tg_dma_available(s->conn) ? 2 : 0));
++    break;
++  case CMD_MAP_BAR:
++    err = map_bar(s, q->bar, &r);
++    break;
++  case CMD_RING_OPEN:
++    if (q->arg0 != TG_RING_ABI || (pass_fd = open_ring(s)) < 0) err = EINVAL;
++    r.resp0 = TG_MAPPING_SIZE;
++    r.resp1 = TG_WINDOW_OFFSET;
++    break;
++  case CMD_MAP_DMA_V2:
++  case CMD_MAP_SYSMEM_FD:
++    if (s->mock || q->arg1 > 1) { err = EINVAL; break; }
++    err = q->cmd == CMD_MAP_DMA_V2 ? tg_dma_map(s->conn, q->arg0, (int)q->arg1, &dma) :
++                                      tg_dma_map_legacy(s->conn, q->arg0, (int)q->arg1, &dma);
++    if (!err) { r.resp0 = dma->size; r.resp1 = dma->handle; pass_fd = dma->fd; }
++    break;
++  case CMD_UNMAP_DMA:
++    err = s->mock ? EINVAL : tg_dma_release(s->conn, q->arg0);
++    break;
++  case CMD_FINISH_DMA:
++    // The caller explicitly certifies all reachable GPU queues have stopped.
++    // EOF and device removal cannot establish that condition.
++    err = s->mock || !tg_dma_available(s->conn) ? ENOTSUP : tg_dma_finish(s->conn);
++    break;
++  case CMD_CFG_READ:
++  case CMD_CFG_WRITE:
++    err = cfg(s, q->cmd == CMD_CFG_WRITE, q->arg0, q->arg1, &val);
++    if (q->cmd == CMD_CFG_READ) r.resp0 = val;
++    break;
++  case CMD_RESIZE_BAR:
++    break;
++  case CMD_RESET:
++    if (!s->mock && IOConnectCallScalarMethod(s->conn, 2, NULL, 0, NULL, NULL) != KERN_SUCCESS) err = EIO;
++    break;
++  case CMD_MMIO_READ:
++  case CMD_MMIO_WRITE:
++    err = bar_copy(s, q->bar, q->arg0, s->scratch, (uint32_t)q->arg1, q->cmd == CMD_MMIO_WRITE);
++    r.resp0 = q->arg1;
++    break;
++  default:
++    err = ENOTSUP;
++    break;
++  }
++  pthread_mutex_unlock(&s->device_lock);
++  if (q->cmd == CMD_MMIO_WRITE) return err == 0;
++  if (err) r = (response_t){.status = 1};
++  bool ok = respond(s->fd, r, pass_fd);
++  if (pass_fd >= 0 && q->cmd == CMD_RING_OPEN) close(pass_fd);
++  if (!ok || err) return ok;
++  if (q->cmd == CMD_MMIO_READ) return write_exact(s->fd, s->scratch, (size_t)q->arg1);
++  if (q->cmd == CMD_MAP_DMA_V2) {
++    uint32_t count = dma->count;
++    return write_exact(s->fd, &count, sizeof(count)) && write_exact(s->fd, dma->segments, count * sizeof(*dma->segments));
++  }
++  return true;
+ }
+ 
+-int run_server(const char *sock_path) {
+-  int server_fd = socket(AF_UNIX, SOCK_STREAM, 0);
+-  if (server_fd < 0) { perror("socket"); return 1; }
+-
++static void queue_barrier(void *unused) { (void)unused; }
++static void cleanup(session *s) {
++  atomic_store(&s->stopping, true);
++  if (s->ring) {
++    atomic_store(&s->ring->closed, 1);
++    // Invalidate the exact slept-on value as well as waking an existing waiter.
++    atomic_fetch_add(&s->ring->head, 1);
++    tg_wake(&s->ring->head);
++    tg_wake(&s->ring->tail);
++    pthread_join(s->worker, NULL);
++    munmap(s->ring, TG_MAPPING_SIZE);
++  }
++  if (s->notification) IOObjectRelease(s->notification);
++  if (s->port) IONotificationPortDestroy(s->port);
++  if (s->notify_queue) {
++    dispatch_sync_f(s->notify_queue, NULL, queue_barrier);
++    dispatch_release(s->notify_queue);
++  }
++  for (unsigned i = 0; i < 6; ++i) {
++    if (!s->bars[i].addr) continue;
++    if (s->mock) munmap((void *)s->bars[i].addr, s->bars[i].size);
++    else IOConnectUnmapMemory64(s->conn, i, mach_task_self(), s->bars[i].addr);
++  }
++  if (s->conn) { IOServiceClose(s->conn); tg_dma_dispose(); }
++  if (s->assertion) IOPMAssertionRelease(s->assertion);
++  free(s->scratch);
++  pthread_mutex_destroy(&s->device_lock);
++}
++static void handle_client(int fd, bool mock) {
++  session s = {.fd = fd, .mock = mock};
++  if (pthread_mutex_init(&s.device_lock, NULL)) return;
++  if (open_device(&s)) {
++    request_t req;
++    while (!atomic_load(&s.stopping) && read_exact(fd, &req, sizeof(req)) && serve_request(&s, &req)) {}
++  } else {
++    // Wait for a real request so an fd-returning caller sees a framed error.
++    request_t req;
++    if (read_exact(fd, &req, sizeof(req))) {
++      const char *msg = "Cannot acquire TinyGPU driver or idle-sleep assertion";
++      if (respond(fd, (response_t){.status = 1, .resp0 = strlen(msg)}, -1)) write_exact(fd, msg, strlen(msg));
++    }
++  }
++  cleanup(&s);
++}
++static int serve(const char *path, bool mock) {
+   struct sockaddr_un addr = {.sun_family = AF_UNIX};
+-  strncpy(addr.sun_path, sock_path, sizeof(addr.sun_path) - 1);
+-  unlink(sock_path);
+-
+-  if (bind(server_fd, (struct sockaddr*)&addr, sizeof(addr)) < 0) { perror("bind"); close(server_fd); return 1; }
+-  if (listen(server_fd, 1) < 0) { perror("listen"); close(server_fd); return 1; }
+-  printf("listening on %s\n", sock_path);
+-
+-  while (1) {
+-    int client_fd = accept(server_fd, NULL, NULL);
+-    if (client_fd < 0) { if (errno == EINTR) continue; perror("accept"); break; }
+-    if (g_client_active) { printf("rejected: client already connected\n"); close(client_fd); continue; }
+-    g_client_active = 1;
+-    handle_client(client_fd);
+-    g_client_active = 0;
+-    close(client_fd);
++  if (!path || !*path || strlen(path) >= sizeof(addr.sun_path)) {
++    fprintf(stderr, "Invalid socket path\n");
++    return 1;
+   }
+-
+-  close(server_fd);
+-  unlink(sock_path);
+-  cleanup();
+-  return 0;
++  memcpy(addr.sun_path, path, strlen(path) + 1);
++  int server = socket(AF_UNIX, SOCK_STREAM, 0);
++  if (server < 0) { perror("socket"); return 1; }
++  fcntl(server, F_SETFD, FD_CLOEXEC);
++  // Refuse to remove another listener or an unrelated file.
++  mode_t previous = umask(0077);
++  int bound = bind(server, (struct sockaddr *)&addr, sizeof(addr));
++  umask(previous);
++  if (bound < 0) { perror("bind"); close(server); return 1; }
++  if (listen(server, 1)) { perror("listen"); close(server); unlink(path); return 1; }
++  fprintf(stderr, "TinyGPU %s listening on %s\n", mock ? "RAM backend" : "driver backend", path);
++  for (;;) {
++    int fd = accept(server, NULL, NULL);
++    if (fd < 0) { if (errno == EINTR) continue; perror("accept"); break; }
++    fcntl(fd, F_SETFD, FD_CLOEXEC);
++    int on = 1;
++    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof(on));
++    uid_t uid; gid_t gid;
++    if (!getpeereid(fd, &uid, &gid) && uid == geteuid()) handle_client(fd, mock);
++    close(fd);
++  }
++  close(server);
++  unlink(path);
++  return 1;
++}
++int run_server(const char *path) { return serve(path, false); }
++
++#ifdef TINYGPU_STANDALONE
++int main(int argc, char **argv) {
++  if (argc == 3 && !strcmp(argv[1], "--simulate")) return serve(argv[2], true);
++  if (argc == 2) return run_server(argv[1]);
++  fprintf(stderr, "usage: %s [--simulate] SOCKET\n", argv[0]);
++  return 2;
+ }
++#endif
+diff --git a/extra/usbgpu/tbgpu/installer/Shared/tinygpu_dma_abi.h b/extra/usbgpu/tbgpu/installer/Shared/tinygpu_dma_abi.h
+new file mode 100644
+index 0000000..7c018bf
+--- /dev/null
++++ b/extra/usbgpu/tbgpu/installer/Shared/tinygpu_dma_abi.h
+@@ -0,0 +1,15 @@
++#ifndef TINYGPU_DMA_ABI_H
++#define TINYGPU_DMA_ABI_H
++
++#include <stdint.h>
++
++// DriverKit user-client selectors. Socket command numbers are independent.
++enum {
++  TG_PREPARE_LEGACY = 3, TG_PREPARE_V2 = 4, TG_RELEASE_DMA = 5, TG_DMA_VERSION = 6,
++  TG_FINISH_DMA_SESSION = 7,
++  TG_DMA_ABI = 2, TG_MAX_DMA_SEGMENTS = 65536
++};
++#define TG_MAX_DMA_BYTES (32ULL << 30)
++typedef struct { uint64_t address, length; } tg_dma_segment;
++
++#endif
+diff --git a/extra/usbgpu/tbgpu/installer/Shared/tinygpu_dma_server.h b/extra/usbgpu/tbgpu/installer/Shared/tinygpu_dma_server.h
+new file mode 100644
+index 0000000..58af94c
+--- /dev/null
++++ b/extra/usbgpu/tbgpu/installer/Shared/tinygpu_dma_server.h
+@@ -0,0 +1,175 @@
++#ifndef TINYGPU_DMA_SERVER_H
++#define TINYGPU_DMA_SERVER_H
++
++#include <errno.h>
++#include <fcntl.h>
++#include <inttypes.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/mman.h>
++#include <unistd.h>
++#include <IOKit/IOKitLib.h>
++#include "tinygpu_dma_abi.h"
++
++// Owned by the single serving thread and scoped to one IOServiceOpen connection.
++typedef struct tg_dma_allocation {
++  uint64_t handle, size;
++  void *ptr;
++  int fd, v2;
++  uint32_t count;
++  tg_dma_segment *segments;
++  char name[32];
++  struct tg_dma_allocation *next;
++} tg_dma_allocation;
++
++static tg_dma_allocation *tg_allocations;
++static uint64_t tg_legacy_handle = 1;
++
++static int tg_dma_available(io_connect_t conn) {
++  uint64_t version = 0;
++  uint32_t count = 1;
++  return conn && IOConnectCallScalarMethod(conn, TG_DMA_VERSION, NULL, 0, &version, &count) == KERN_SUCCESS &&
++         count == 1 && version == TG_DMA_ABI;
++}
++
++static void tg_dma_destroy(tg_dma_allocation *a) {
++  if (a->ptr != MAP_FAILED) munmap(a->ptr, a->size);
++  if (a->fd >= 0) close(a->fd);
++  if (a->name[0]) shm_unlink(a->name);
++  free(a->segments);
++  free(a);
++}
++
++static tg_dma_allocation *tg_dma_create(uint64_t requested, size_t page) {
++  if (!requested || requested > TG_MAX_DMA_BYTES || !page) return NULL;
++  tg_dma_allocation *a = calloc(1, sizeof(*a));
++  if (!a) return NULL;
++  a->fd = -1;
++  a->ptr = MAP_FAILED;
++  a->size = ((requested + page - 1) / page) * page;
++  char name[32];
++  uint64_t nonce;
++  arc4random_buf(&nonce, sizeof(nonce));
++  snprintf(name, sizeof(name), "/tg-%016" PRIx64, nonce);
++  a->fd = shm_open(name, O_RDWR | O_CREAT | O_EXCL, 0600);
++  if (a->fd < 0) goto fail;
++  strlcpy(a->name, name, sizeof(a->name));
++  // From here on, the fd is the sole capability for opening this object.
++  if (shm_unlink(name) != 0) goto fail;
++  a->name[0] = 0;
++  if (fcntl(a->fd, F_SETFD, FD_CLOEXEC) || ftruncate(a->fd, a->size)) goto fail;
++  a->ptr = mmap(NULL, a->size, PROT_READ | PROT_WRITE, MAP_SHARED, a->fd, 0);
++  if (a->ptr != MAP_FAILED) return a;
++fail:
++  tg_dma_destroy(a);
++  return NULL;
++}
++
++static int tg_dma_complete(io_connect_t conn, uint64_t handle) {
++  return IOConnectCallScalarMethod(conn, TG_RELEASE_DMA, &handle, 1, NULL, NULL) == KERN_SUCCESS ? 0 : -1;
++}
++
++static int tg_dma_release(io_connect_t conn, uint64_t handle) {
++  tg_dma_allocation **link = &tg_allocations;
++  while (*link && (*link)->handle != handle) link = &(*link)->next;
++  if (!*link || !(*link)->v2 || tg_dma_complete(conn, handle)) return -1;
++  tg_dma_allocation *a = *link;
++  *link = a->next;
++  tg_dma_destroy(a);
++  return 0;
++}
++
++static int tg_dma_table_valid(const tg_dma_allocation *a, int contiguous, size_t alignment) {
++  if (!a->count || (contiguous && a->count != 1)) return 0;
++  uint64_t left = a->size;
++  for (uint32_t i = 0; i < a->count; i++) {
++    const tg_dma_segment s = a->segments[i];
++    if (!s.length || s.address % alignment || s.length % alignment || s.length > left ||
++        s.address > UINT64_MAX - s.length) return 0;
++    left -= s.length;
++  }
++  return left == 0;
++}
++
++static int tg_dma_prepare(io_connect_t conn, uint64_t requested, int contiguous,
++    int legacy, tg_dma_allocation **out) {
++  *out = NULL;
++  int v2 = tg_dma_available(conn);
++  if ((!legacy && !v2) || (contiguous != 0 && contiguous != 1)) return -1;
++  size_t page = (size_t)getpagesize();
++  tg_dma_allocation *a = tg_dma_create(requested, page);
++  if (!a) return -1;
++  a->v2 = v2;
++
++  uint64_t slots = a->size / page;
++  if (slots < 512) slots = 512; // Out-of-line IOMemoryDescriptor on Darwin.
++  if (slots > TG_MAX_DMA_SEGMENTS) slots = TG_MAX_DMA_SEGMENTS;
++  if (!v2) slots = 512;
++  size_t bytes = slots * sizeof(*a->segments);
++  a->segments = calloc(slots, sizeof(*a->segments));
++  if (!a->segments) goto fail;
++  if (v2) {
++    uint64_t in[2] = {(uintptr_t)a->ptr, a->size}, scalars[2] = {0};
++    uint32_t nscalar = 2;
++    if (IOConnectCallMethod(conn, TG_PREPARE_V2, in, 2, NULL, 0,
++                            scalars, &nscalar, a->segments, &bytes) != KERN_SUCCESS) goto fail;
++    a->handle = scalars[0];
++    if (nscalar == 2 && a->handle && scalars[1] <= slots && scalars[1] <= bytes / sizeof(*a->segments))
++      a->count = (uint32_t)scalars[1];
++  } else {
++    if (!tg_legacy_handle ||
++        IOConnectCallStructMethod(conn, TG_PREPARE_LEGACY, a->ptr, a->size, a->segments, &bytes) != KERN_SUCCESS)
++      goto fail;
++    a->handle = tg_legacy_handle++;
++    const size_t received = bytes / sizeof(*a->segments);
++    while (a->count < slots && a->count < received && a->segments[a->count].length) a->count++;
++    if (a->count == slots || a->count == received) a->count = 0; // No terminator.
++  }
++  // From this point the dext may own a live DMA mapping, even if validation
++  // fails. On an old dext only IOServiceClose can drop it.
++  a->next = tg_allocations;
++  tg_allocations = a;
++  if (!tg_dma_table_valid(a, contiguous, v2 ? page : 4096)) goto rollback;
++  if (legacy) {
++    size_t span = a->count * sizeof(*a->segments);
++    if (span + sizeof(*a->segments) > a->size) goto rollback;
++    memcpy(a->ptr, a->segments, span);
++    memset((char *)a->ptr + span, 0, sizeof(*a->segments));
++  }
++  *out = a;
++  return 0;
++rollback:
++  if (a->v2 && a->handle) (void)tg_dma_release(conn, a->handle);
++  return -1;
++fail:
++  tg_dma_destroy(a);
++  return -1;
++}
++
++static int tg_dma_map(io_connect_t conn, uint64_t size, int contiguous, tg_dma_allocation **out) {
++  return tg_dma_prepare(conn, size, contiguous, 0, out);
++}
++
++static int tg_dma_map_legacy(io_connect_t conn, uint64_t size, int contiguous, tg_dma_allocation **out) {
++  return tg_dma_prepare(conn, size, contiguous, 1, out);
++}
++
++// Call after an explicit successful fence acknowledgement or after IOServiceClose.
++static void tg_dma_dispose(void) {
++  while (tg_allocations) {
++    tg_dma_allocation *a = tg_allocations;
++    tg_allocations = a->next;
++    tg_dma_destroy(a);
++  }
++  tg_legacy_handle = 1;
++}
++
++static int tg_dma_finish(io_connect_t conn) {
++  if (IOConnectCallScalarMethod(conn, TG_FINISH_DMA_SESSION, NULL, 0, NULL, NULL) != KERN_SUCCESS)
++    return -1;
++  tg_dma_dispose();
++  return 0;
++}
++
++#endif
+diff --git a/extra/usbgpu/tbgpu/installer/TinyGPUDriverExtension.xcodeproj/project.pbxproj b/extra/usbgpu/tbgpu/installer/TinyGPUDriverExtension.xcodeproj/project.pbxproj
+index ec551aa..f3f572c 100644
+--- a/extra/usbgpu/tbgpu/installer/TinyGPUDriverExtension.xcodeproj/project.pbxproj
++++ b/extra/usbgpu/tbgpu/installer/TinyGPUDriverExtension.xcodeproj/project.pbxproj
+@@ -62,12 +62,12 @@
+ 		0A5C11DC2F18E461006DBBCA /* server.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = server.c; sourceTree = "<group>"; };
+ 		0A5C11DE2F18E468006DBBCA /* TinyGPU-Bridging-Header.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = "TinyGPU-Bridging-Header.h"; sourceTree = "<group>"; };
+ 		0ACB55382E9CB880007029EF /* PCIDriverKit.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = PCIDriverKit.framework; path = System/DriverKit/System/Library/Frameworks/PCIDriverKit.framework; sourceTree = SDKROOT; };
+-		0AD7C2D62F18D3DB00562D1A /* IOKit.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = IOKit.framework; path = Platforms/MacOSX.platform/Developer/SDKs/MacOSX26.2.sdk/System/Library/Frameworks/IOKit.framework; sourceTree = DEVELOPER_DIR; };
+-		0AD7C2D82F18D3E300562D1A /* CoreFoundation.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = CoreFoundation.framework; path = Platforms/MacOSX.platform/Developer/SDKs/MacOSX26.2.sdk/System/Library/Frameworks/CoreFoundation.framework; sourceTree = DEVELOPER_DIR; };
++		0AD7C2D62F18D3DB00562D1A /* IOKit.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = IOKit.framework; path = System/Library/Frameworks/IOKit.framework; sourceTree = SDKROOT; };
++		0AD7C2D82F18D3E300562D1A /* CoreFoundation.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = CoreFoundation.framework; path = System/Library/Frameworks/CoreFoundation.framework; sourceTree = SDKROOT; };
+ 		0AD7C2E42F18DEB800562D1A /* TinyGPUCLIRunner.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TinyGPUCLIRunner.swift; sourceTree = "<group>"; };
+ 		0AFA851D2F1CE486005FDAC2 /* TinyGPUDriver.Release.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = TinyGPUDriver.Release.entitlements; sourceTree = "<group>"; };
+-		54798268286A3512009785F6 /* CoreAudio.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = CoreAudio.framework; path = Platforms/MacOSX.platform/Developer/SDKs/MacOSX13.0.sdk/System/Library/Frameworks/CoreAudio.framework; sourceTree = DEVELOPER_DIR; };
+-		549EB130286A2B98009D38AB /* IOKit.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = IOKit.framework; path = Platforms/MacOSX.platform/Developer/SDKs/MacOSX13.0.sdk/System/Library/Frameworks/IOKit.framework; sourceTree = DEVELOPER_DIR; };
++		54798268286A3512009785F6 /* CoreAudio.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = CoreAudio.framework; path = System/Library/Frameworks/CoreAudio.framework; sourceTree = SDKROOT; };
++		549EB130286A2B98009D38AB /* IOKit.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = IOKit.framework; path = System/Library/Frameworks/IOKit.framework; sourceTree = SDKROOT; };
+ 		549EB132286A2B9D009D38AB /* IOKit.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = IOKit.framework; path = Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS16.0.sdk/System/Library/Frameworks/IOKit.framework; sourceTree = DEVELOPER_DIR; };
+ 		54E42BB8286A1696000E1E9A /* TinyGPUApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TinyGPUApp.swift; sourceTree = "<group>"; };
+ 		54E42BBA286A1697000E1E9A /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+@@ -80,15 +80,15 @@
+ 		C5B7D9C626128AC50089B4C3 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+ 		C5B7D9CC26128ADA0089B4C3 /* AudioDriverKit.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = AudioDriverKit.framework; path = System/DriverKit/System/Library/Frameworks/AudioDriverKit.framework; sourceTree = SDKROOT; };
+ 		C5B7D9CE26128B150089B4C3 /* TinyGPUDriver.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = TinyGPUDriver.entitlements; sourceTree = "<group>"; };
+-		C5C0063326178F98003345D8 /* AppKit.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = AppKit.framework; path = Platforms/MacOSX.platform/Developer/SDKs/MacOSX12.0.sdk/System/Library/Frameworks/AppKit.framework; sourceTree = DEVELOPER_DIR; };
+-		C5C006352617ACB8003345D8 /* CoreAudio.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = CoreAudio.framework; path = Platforms/MacOSX.platform/Developer/SDKs/MacOSX12.0.sdk/System/Library/Frameworks/CoreAudio.framework; sourceTree = DEVELOPER_DIR; };
+-		C5C3BBB12612ACD3003C7BFE /* AudioDriverKit.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = AudioDriverKit.framework; path = Platforms/DriverKit.platform/Developer/SDKs/DriverKit.MacOSX21.0.Internal.sdk/System/DriverKit/System/Library/Frameworks/AudioDriverKit.framework; sourceTree = DEVELOPER_DIR; };
+-		C5C3BBB42612ACEF003C7BFE /* DriverKit.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = DriverKit.framework; path = Platforms/DriverKit.platform/Developer/SDKs/DriverKit.MacOSX21.0.Internal.sdk/System/DriverKit/System/Library/Frameworks/DriverKit.framework; sourceTree = DEVELOPER_DIR; };
++		C5C0063326178F98003345D8 /* AppKit.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = AppKit.framework; path = System/Library/Frameworks/AppKit.framework; sourceTree = SDKROOT; };
++		C5C006352617ACB8003345D8 /* CoreAudio.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = CoreAudio.framework; path = System/Library/Frameworks/CoreAudio.framework; sourceTree = SDKROOT; };
++		C5C3BBB12612ACD3003C7BFE /* AudioDriverKit.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = AudioDriverKit.framework; path = System/DriverKit/System/Library/Frameworks/AudioDriverKit.framework; sourceTree = SDKROOT; };
++		C5C3BBB42612ACEF003C7BFE /* DriverKit.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = DriverKit.framework; path = System/DriverKit/System/Library/Frameworks/DriverKit.framework; sourceTree = SDKROOT; };
+ 		C5D787AB261667FC006047E5 /* TinyGPUDriverUserClient.iig */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.iig; path = TinyGPUDriverUserClient.iig; sourceTree = "<group>"; };
+ 		C5D787AD26168D1E006047E5 /* TinyGPUDriverUserClient.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = TinyGPUDriverUserClient.cpp; sourceTree = "<group>"; };
+-		C5D787B026169723006047E5 /* IOKit.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = IOKit.framework; path = Platforms/MacOSX.platform/Developer/SDKs/MacOSX12.0.sdk/System/Library/Frameworks/IOKit.framework; sourceTree = DEVELOPER_DIR; };
+-		C5D787B22616973F006047E5 /* SystemExtensions.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = SystemExtensions.framework; path = Platforms/MacOSX.platform/Developer/SDKs/MacOSX12.0.sdk/System/Library/Frameworks/SystemExtensions.framework; sourceTree = DEVELOPER_DIR; };
+-		C5D787B426169747006047E5 /* Foundation.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Foundation.framework; path = Platforms/MacOSX.platform/Developer/SDKs/MacOSX12.0.sdk/System/Library/Frameworks/Foundation.framework; sourceTree = DEVELOPER_DIR; };
++		C5D787B026169723006047E5 /* IOKit.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = IOKit.framework; path = System/Library/Frameworks/IOKit.framework; sourceTree = SDKROOT; };
++		C5D787B22616973F006047E5 /* SystemExtensions.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = SystemExtensions.framework; path = System/Library/Frameworks/SystemExtensions.framework; sourceTree = SDKROOT; };
++		C5D787B426169747006047E5 /* Foundation.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Foundation.framework; path = System/Library/Frameworks/Foundation.framework; sourceTree = SDKROOT; };
+ /* End PBXFileReference section */
+ 
+ /* Begin PBXFrameworksBuildPhase section */
+@@ -449,6 +449,7 @@
+ 				DRIVERKIT_DEPLOYMENT_TARGET = 22.0;
+ 				ENABLE_STRICT_OBJC_MSGSEND = YES;
+ 				ENABLE_TESTABILITY = YES;
++				CLANG_CXX_LANGUAGE_STANDARD = "gnu++17";
+ 				GCC_C_LANGUAGE_STANDARD = gnu11;
+ 				GCC_DYNAMIC_NO_PIC = NO;
+ 				GCC_NO_COMMON_BLOCKS = YES;
+@@ -509,6 +510,7 @@
+ 				DRIVERKIT_DEPLOYMENT_TARGET = 22.0;
+ 				ENABLE_NS_ASSERTIONS = NO;
+ 				ENABLE_STRICT_OBJC_MSGSEND = YES;
++				CLANG_CXX_LANGUAGE_STANDARD = "gnu++17";
+ 				GCC_C_LANGUAGE_STANDARD = gnu11;
+ 				GCC_NO_COMMON_BLOCKS = YES;
+ 				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+diff --git a/extra/usbgpu/tbgpu/installer/TinyGPUDriverExtension/TinyGPUDMAParts.hpp b/extra/usbgpu/tbgpu/installer/TinyGPUDriverExtension/TinyGPUDMAParts.hpp
+new file mode 100644
+index 0000000..7915b00
+--- /dev/null
++++ b/extra/usbgpu/tbgpu/installer/TinyGPUDriverExtension/TinyGPUDMAParts.hpp
+@@ -0,0 +1,137 @@
++#pragma once
++
++struct DMAPart {
++  IODMACommand *cmd;
++  DMAPart *next;
++};
++
++struct TinyGPUDMAAllocation {
++  uint64_t handle, legacyType;
++  IOBufferMemoryDescriptor *legacyBuffer;
++  DMAPart *parts;
++  TinyGPUDMAAllocation *next;
++};
++
++using Allocation = TinyGPUDMAAllocation;
++
++// Leave a failed completion owned and retryable until the user client stops.
++static inline kern_return_t finishParts(Allocation *entry, bool terminating) {
++  kern_return_t result = kIOReturnSuccess;
++  DMAPart **link = &entry->parts;
++  while (*link) {
++    DMAPart *part = *link;
++    kern_return_t err = part->cmd->CompleteDMA(kIODMACommandCompleteDMANoOptions);
++    if (err && !terminating && err != kIOReturnNotReady) {
++      result = err;
++      link = &part->next;
++      continue;
++    }
++    part->cmd->release();
++    *link = part->next;
++    delete part;
++  }
++  return result;
++}
++
++static inline void destroyEntry(Allocation *entry) {
++  finishParts(entry, true);
++  if (entry->legacyBuffer) entry->legacyBuffer->release();
++  delete entry;
++}
++
++// The DriverKit RPC transports at most 32 segments per command. Its success
++// status does not guarantee they cover the entire range. First try the whole
++// mapping for a contiguous IOVA. On incomplete coverage retry smaller,
++// host-page-aligned subdescriptors, each with its own retained DMA command.
++static inline kern_return_t prepareParts(TinyGPUDriver *driver, IOMemoryDescriptor *source,
++    uint64_t size, Allocation *entry, tg_dma_segment *output, uint32_t capacity,
++    uint32_t *outCount, uint64_t direction) {
++  uint64_t offset = 0, chunk = size;
++  uint32_t count = 0;
++  tg_dma_segment last = {};
++  while (offset < size) {
++    uint64_t length = size - offset < chunk ? size - offset : chunk;
++    IOMemoryDescriptor *slice = nullptr;
++    kern_return_t err = IOMemoryDescriptor::CreateSubMemoryDescriptor(direction, offset, length, source, &slice);
++    if (err || !slice) return err ? err : kIOReturnNoMemory;
++    DMAPart *part = new DMAPart{};
++    if (!part) { slice->release(); return kIOReturnNoMemory; }
++    constexpr uint32_t rpcLimit = 32;
++    IOAddressSegment local[rpcLimit];
++    uint32_t localCount = rpcLimit;
++    err = driver->SetupDMA(slice, length, &part->cmd, local, &localCount, direction);
++    slice->release();
++    if (!err) {
++      part->next = entry->parts;
++      entry->parts = part;
++      uint64_t covered = 0;
++      if (!localCount || localCount > rpcLimit) return kIOReturnIOError;
++      for (uint32_t i = 0; i < localCount; i++) {
++        if (!local[i].length || local[i].length > length - covered ||
++            local[i].address > UINT64_MAX - local[i].length) return kIOReturnIOError;
++        covered += local[i].length;
++      }
++      if (covered == length) {
++        for (uint32_t i = 0; i < localCount; i++) {
++          const auto &seg = local[i];
++          if (count && last.address + last.length == seg.address) {
++            last.length += seg.length;
++            output[count - 1] = last;
++          } else {
++            if (count >= capacity) return kIOReturnNoSpace;
++            last = {seg.address, seg.length};
++            output[count++] = last;
++          }
++        }
++        offset += length;
++        continue;
++      }
++      // Do not publish/use this partial command. If completion fails the
++      // outer rollback still owns it.
++      err = part->cmd->CompleteDMA(kIODMACommandCompleteDMANoOptions);
++      if (err) return err;
++      part->cmd->release();
++      entry->parts = part->next;
++    } else if (err != kIOReturnNoSpace && err != kIOReturnMessageTooLarge) {
++      delete part;
++      return err;
++    }
++    delete part;
++    if (length <= IOVMPageSize) return kIOReturnNoSpace;
++    chunk = (length / 2 / IOVMPageSize) * IOVMPageSize;
++    if (!chunk) chunk = IOVMPageSize;
++  }
++  *outCount = count;
++  return kIOReturnSuccess;
++}
++
++static inline void clearList(Allocation *&head) {
++  while (head) {
++    Allocation *entry = head;
++    head = entry->next;
++    destroyEntry(entry);
++  }
++}
++
++// Mutated only under the provider's PCI lock. A recovery session can open
++// while old mappings are retained, but PCI access stays blocked until reset.
++struct TinyGPUSessions {
++  IOUserClient *owner = nullptr;
++  Allocation *retired = nullptr;
++
++  bool claim(IOUserClient *client) {
++    if (owner) return false;
++    owner = client;
++    return true;
++  }
++
++  void end(IOUserClient *client, Allocation *outstanding) {
++    if (outstanding) {
++      Allocation *last = outstanding;
++      while (last->next) last = last->next;
++      last->next = retired;
++      retired = outstanding;
++    }
++    if (owner == client) owner = nullptr;
++  }
++};
+diff --git a/extra/usbgpu/tbgpu/installer/TinyGPUDriverExtension/TinyGPUDriver.cpp b/extra/usbgpu/tbgpu/installer/TinyGPUDriverExtension/TinyGPUDriver.cpp
+index e550e6e..962196e 100644
+--- a/extra/usbgpu/tbgpu/installer/TinyGPUDriverExtension/TinyGPUDriver.cpp
++++ b/extra/usbgpu/tbgpu/installer/TinyGPUDriverExtension/TinyGPUDriver.cpp
+@@ -1,11 +1,23 @@
+ #include "TinyGPUDriver.h"
+ #include "TinyGPUDriverUserClient.h"
+-#include <DriverKit/IOLib.h>
++#include <DriverKit/DriverKit.h>
++#include "../Shared/tinygpu_dma_abi.h"
++#include "TinyGPUDMAParts.hpp"
+ #include <PCIDriverKit/PCIDriverKit.h>
+ 
+ struct TinyGPUDriver_IVars
+ {
+-	IOPCIDevice *pci = nullptr;
++	IOPCIDevice *pci = nullptr; // Borrowed while the provider is open.
++	IOLock *lock = nullptr;
++  TinyGPUSessions sessions;
++};
++
++// Direct calls from a user client's queue can race provider termination.
++class PCIGuard {
++  IOLock *lock;
++public:
++  explicit PCIGuard(IOLock *l) : lock(l) { IOLockLock(lock); }
++  ~PCIGuard() { IOLockUnlock(lock); }
+ };
+ 
+ bool TinyGPUDriver::init()
+@@ -22,12 +34,19 @@ bool TinyGPUDriver::init()
+ 		return false;
+ 	}
+ 
+-	return true;
++	ivars->lock = IOLockAlloc();
++	return ivars->lock != nullptr;
+ }
+ 
+ void TinyGPUDriver::free()
+ {
+-	IOSafeDeleteNULL(ivars, TinyGPUDriver_IVars, 1);
++	if (ivars) {
++    // Driver and children have stopped; PCI was closed before dropping residual mappings.
++    clearList(ivars->sessions.retired);
++    IOLockFreeZero(ivars->lock);
++  }
++	delete ivars;
++	ivars = nullptr;
+ 	super::free();
+ }
+ 
+@@ -39,6 +58,7 @@ kern_return_t TinyGPUDriver::Start_Impl(IOService* in_provider)
+ 	kern_return_t err = Start(in_provider, SUPERDISPATCH);
+ 	if (err) return err;
+ 
++	PCIGuard guard(ivars->lock);
+ 	ivars->pci = OSDynamicCast(IOPCIDevice, in_provider);
+ 	if (!ivars->pci) return kIOReturnNoDevice;
+ 
+@@ -54,7 +74,7 @@ kern_return_t TinyGPUDriver::Start_Impl(IOService* in_provider)
+ 	ivars->pci->ConfigurationRead16(kIOPCIConfigurationOffsetDeviceID, &dev);
+ 	os_log(OS_LOG_DEFAULT, "tinygpu: opened device ven=0x%04x dev=0x%04x", ven, dev);
+ 
+-	uint16_t commandRegister;
++	uint16_t commandRegister = 0;
+ 	ivars->pci->ConfigurationRead16(kIOPCIConfigurationOffsetCommand, &commandRegister);
+ 	commandRegister |= (kIOPCICommandIOSpace | kIOPCICommandBusMaster | kIOPCICommandMemorySpace);
+ 	ivars->pci->ConfigurationWrite16(kIOPCIConfigurationOffsetCommand, commandRegister);
+@@ -63,7 +83,8 @@ kern_return_t TinyGPUDriver::Start_Impl(IOService* in_provider)
+ 	SetName(service_name);
+ 
+ 	os_log(OS_LOG_DEFAULT, "tinygpu: will register service %s", service_name);
+-	RegisterService();
++	err = RegisterService();
++	if (err) { ivars->pci->Close(this, 0); ivars->pci = nullptr; return err; }
+ 
+ 	os_log(OS_LOG_DEFAULT, "tinygpu: service started %s", service_name);
+ 	return 0;
+@@ -71,95 +92,91 @@ kern_return_t TinyGPUDriver::Start_Impl(IOService* in_provider)
+ 
+ kern_return_t TinyGPUDriver::Stop_Impl(IOService* in_provider)
+ {
+-	ivars->pci->Close(this, 0);
+-	return 0;
++	if (ivars && ivars->lock) {
++    PCIGuard guard(ivars->lock);
++    if (ivars->pci) {
++      uint16_t command = UINT16_MAX;
++      ivars->pci->ConfigurationRead16(kIOPCIConfigurationOffsetCommand, &command);
++      if (command != UINT16_MAX && (command & kIOPCICommandBusMaster)) {
++        ivars->pci->ConfigurationWrite16(kIOPCIConfigurationOffsetCommand, command & ~kIOPCICommandBusMaster);
++        ivars->pci->ConfigurationRead16(kIOPCIConfigurationOffsetCommand, &command);
++      }
++      ivars->pci->Close(this, 0);
++      ivars->pci = nullptr;
++    }
++  }
++  return Stop(in_provider, SUPERDISPATCH);
+ }
+ 
+ kern_return_t TinyGPUDriver::NewUserClient_Impl(uint32_t in_type, IOUserClient** out_user_client)
+ {
+-	kern_return_t err = 0;
++  if (!out_user_client || in_type != 0) return kIOReturnBadArgument;
++  *out_user_client = nullptr;
++  IOService *service = nullptr;
++  kern_return_t err = Create(this, "TinyGPUDriverUserClientProperties", &service);
++  if (err) return err;
++  *out_user_client = OSDynamicCast(IOUserClient, service);
++  if (!*out_user_client) { if (service) service->release(); return kIOReturnError; }
++  return kIOReturnSuccess;
++}
+ 
+-	IOService* user_client_service = nullptr;
+-	err = Create(this, "TinyGPUDriverUserClientProperties", &user_client_service);
+-	if (err) {
+-		os_log(OS_LOG_DEFAULT, "tinygpu: failed to create NewUserClient");
+-		goto error;
+-	}
+-	*out_user_client = OSDynamicCast(IOUserClient, user_client_service);
+-	os_log(OS_LOG_DEFAULT, "tinygpu: NewUserClient created");
++kern_return_t TinyGPUDriver::BeginSession(IOUserClient *client) {
++  PCIGuard guard(ivars->lock);
++  if (!ivars->pci) return kIOReturnNotAttached;
++  return ivars->sessions.claim(client) ? kIOReturnSuccess : kIOReturnExclusiveAccess;
++}
+ 
+-error:
+-	return err;
++void TinyGPUDriver::EndSession(IOUserClient *client, TinyGPUDMAAllocation *outstanding) {
++  PCIGuard guard(ivars->lock);
++  // Keep unsignaled DMA live until explicit reset or terminal PCI detach.
++  if (outstanding) os_log(OS_LOG_DEFAULT, "tinygpu: retaining unfenced DMA after client disconnect");
++  ivars->sessions.end(client, outstanding);
+ }
+ 
+ kern_return_t TinyGPUDriver::MapBar(uint32_t bar, IOMemoryDescriptor** memory)
+ {
++	PCIGuard guard(ivars->lock);
++	if (!ivars->pci || ivars->sessions.retired || !memory || bar >= 6) return kIOReturnNotReady;
+ 	uint8_t barMemoryIndex, barMemoryType;
+ 	uint64_t barMemorySize;
+-	kern_return_t err = ivars->pci->GetBARInfo(bar, &barMemoryIndex, &barMemorySize, &barMemoryType);
++	kern_return_t err = ivars->pci->GetBARInfo((uint8_t)bar, &barMemoryIndex, &barMemorySize, &barMemoryType);
+ 	if (err) return err;
+ 	os_log(OS_LOG_DEFAULT, "tinygpu: bar mapping %d idx=%d", bar, barMemoryIndex);
+ 	return ivars->pci->_CopyDeviceMemoryWithIndex(barMemoryIndex, memory, this);
+ }
+ 
+-static kern_return_t WriteDMASegments(IOMemoryDescriptor* mem, IOAddressSegment* segments, uint32_t segCount,
+-                                      uint64_t mapOffset = 0, uint64_t mapSize = 0)
+-{
+-	// write dma segments to mapped memory as [addr0, len0, addr1, len1, ..., 0, 0]
+-
+-	IOMemoryMap* map = nullptr;
+-	kern_return_t err = mem->CreateMapping(0, 0, 0, mapOffset, mapSize, &map);
+-	if (err || !map) return err ?: kIOReturnError;
+-
+-	uint64_t* out = (uint64_t*)map->GetAddress();
+-	for (uint32_t i = 0; i < segCount; i++) { out[i * 2] = segments[i].address; out[i * 2 + 1] = segments[i].length; }
+-	out[segCount * 2] = 0; out[segCount * 2 + 1] = 0;
+-	map->release();
+-	return 0;
+-}
+-
+ kern_return_t TinyGPUDriver::SetupDMA(IOMemoryDescriptor* memory, uint64_t size, IODMACommand** outCmd,
+-                                       IOAddressSegment* segments, uint32_t* segCount)
++                                       IOAddressSegment* segments, uint32_t* segCount, uint64_t direction)
+ {
+-	IODMACommandSpecification dmaSpec = {.options = 0, .maxAddressBits = 40};
++	PCIGuard guard(ivars->lock);
++  if (!ivars->pci || ivars->sessions.retired) return kIOReturnNotReady;
++  // Device-address limit, independent of the CPU's RAM size (1 TiB aperture).
++  IODMACommandSpecification dmaSpec = {.options = 0, .maxAddressBits = 40};
+ 	IODMACommand* dmaCmd = nullptr;
+ 
+ 	kern_return_t err = IODMACommand::Create(ivars->pci, kIODMACommandCreateNoOptions, &dmaSpec, &dmaCmd);
+ 	if (err) { os_log(OS_LOG_DEFAULT, "tinygpu: DMA create failed err=%d", err); return err; }
+ 
+-	uint64_t flags = kIOMemoryDirectionInOut;
++	uint64_t flags = 0; // PrepareForDMA returns the actual descriptor direction.
+ 	err = dmaCmd->PrepareForDMA(kIODMACommandPrepareForDMANoOptions, memory, 0, size, &flags, segCount, segments);
+ 	if (err) { os_log(OS_LOG_DEFAULT, "tinygpu: PrepareForDMA failed err=%d", err); dmaCmd->release(); return err; }
+ 
+-	*outCmd = dmaCmd;
+-	return 0;
+-}
+-
+-kern_return_t TinyGPUDriver::CreateDMA(size_t size, TinyGPUCreateDMAResp* dmaDesc)
+-{
+-	IOBufferMemoryDescriptor* sharedBuf = nullptr;
+-	kern_return_t err = IOBufferMemoryDescriptor::Create(kIOMemoryDirectionInOut, size, IOVMPageSize, &sharedBuf);
+-	if (err) { os_log(OS_LOG_DEFAULT, "tinygpu: alloc failed err=%d", err); return err; }
+-
+-	IODMACommand* dmaCmd = nullptr;
+-	IOAddressSegment segments[32];
+-	uint32_t segCount = 32;
+-	err = SetupDMA(sharedBuf, size, &dmaCmd, segments, &segCount);
+-	if (err) { sharedBuf->release(); return err; }
+-
+-	err = WriteDMASegments(sharedBuf, segments, segCount, IOVMPageSize, IOVMPageSize);
+-	if (err) { dmaCmd->CompleteDMA(kIODMACommandCompleteDMANoOptions); dmaCmd->release(); sharedBuf->release(); return err; }
++  if ((flags & direction) != direction) {
++    dmaCmd->CompleteDMA(kIODMACommandCompleteDMANoOptions);
++    dmaCmd->release();
++    return kIOReturnNotPermitted;
++  }
+ 
+-	dmaDesc->sharedBuf = sharedBuf;
+-	dmaDesc->dmaCmd = dmaCmd;
+-	os_log(OS_LOG_DEFAULT, "tinygpu: CreateDMA size=0x%zx segs=%u", size, segCount);
++	*outCmd = dmaCmd;
+ 	return 0;
+ }
+ 
+ kern_return_t TinyGPUDriver::CfgRead(uint32_t off, uint32_t size, uint32_t* outVal)
+ {
+-  if (!ivars->pci || !outVal) return kIOReturnNotReady;
++  PCIGuard guard(ivars->lock);
++  if (!ivars->pci || ivars->sessions.retired || !outVal) return kIOReturnNotReady;
+ 
++  if ((size != 1 && size != 2 && size != 4) || off > 4096-size || off % size) return kIOReturnBadArgument;
+   if (size == 1) {
+ 	uint8_t v8 = 0;
+ 	ivars->pci->ConfigurationRead8(off, &v8);
+@@ -178,7 +195,9 @@ kern_return_t TinyGPUDriver::CfgRead(uint32_t off, uint32_t size, uint32_t* outV
+ 
+ kern_return_t TinyGPUDriver::CfgWrite(uint32_t off, uint32_t size, uint32_t val)
+ {
+-  if (!ivars->pci) return kIOReturnNotReady;
++  PCIGuard guard(ivars->lock);
++  if (!ivars->pci || ivars->sessions.retired) return kIOReturnNotReady;
++  if ((size != 1 && size != 2 && size != 4) || off > 4096-size || off % size) return kIOReturnBadArgument;
+   if (size == 1) ivars->pci->ConfigurationWrite8 (off, (uint8_t)val);
+   else if (size == 2) ivars->pci->ConfigurationWrite16(off, (uint16_t)val);
+   else if (size == 4) ivars->pci->ConfigurationWrite32(off, (uint32_t)val);
+@@ -187,12 +206,11 @@ kern_return_t TinyGPUDriver::CfgWrite(uint32_t off, uint32_t size, uint32_t val)
+ 
+ kern_return_t TinyGPUDriver::ResetDevice()
+ {
++	PCIGuard guard(ivars->lock);
+ 	if (!ivars->pci) return kIOReturnNotReady;
+ 	kern_return_t ret = ivars->pci->Reset(kIOPCIDeviceResetTypeFunctionReset);
+-	return ret == kIOReturnSuccess ? ret : ivars->pci->Reset(kIOPCIDeviceResetTypeHotReset);
++	if (ret != kIOReturnSuccess) ret = ivars->pci->Reset(kIOPCIDeviceResetTypeHotReset);
++  if (ret == kIOReturnSuccess) clearList(ivars->sessions.retired);
++  return ret;
+ }
+ 
+-IOPCIDevice* TinyGPUDriver::GetPCI()
+-{
+-	return ivars->pci;
+-}
+diff --git a/extra/usbgpu/tbgpu/installer/TinyGPUDriverExtension/TinyGPUDriver.iig b/extra/usbgpu/tbgpu/installer/TinyGPUDriverExtension/TinyGPUDriver.iig
+index 3697c2e..5332cb4 100644
+--- a/extra/usbgpu/tbgpu/installer/TinyGPUDriverExtension/TinyGPUDriver.iig
++++ b/extra/usbgpu/tbgpu/installer/TinyGPUDriverExtension/TinyGPUDriver.iig
+@@ -7,11 +7,7 @@
+ #include <DriverKit/IOMemoryMap.iig>
+ #include <DriverKit/IODMACommand.iig>
+ 
+-struct TinyGPUCreateDMAResp
+-{
+-	IOBufferMemoryDescriptor* sharedBuf;
+-	IODMACommand* dmaCmd;
+-};
++struct TinyGPUDMAAllocation;
+ 
+ class TinyGPUDriver: public IOService
+ {
+@@ -26,15 +22,15 @@ public:
+ 
+ 	virtual kern_return_t NewUserClient(uint32_t in_type, IOUserClient** out_user_client) override;
+ 
++  kern_return_t BeginSession(IOUserClient *client) LOCALONLY;
++  void EndSession(IOUserClient *client, TinyGPUDMAAllocation *outstanding) LOCALONLY;
+ 	kern_return_t MapBar(uint32_t bar, IOMemoryDescriptor** memory) LOCALONLY;
+-	kern_return_t CreateDMA(size_t size, TinyGPUCreateDMAResp* dmaDesc) LOCALONLY;
+ 	kern_return_t SetupDMA(IOMemoryDescriptor* memory, uint64_t size, IODMACommand** outCmd,
+-	                       IOAddressSegment* segments, uint32_t* segCount) LOCALONLY;
++	                       IOAddressSegment* segments, uint32_t* segCount, uint64_t direction) LOCALONLY;
+ 
+ 	kern_return_t CfgRead(uint32_t off, uint32_t size, uint32_t* val) LOCALONLY;
+ 	kern_return_t CfgWrite(uint32_t off, uint32_t size, uint32_t val) LOCALONLY;
+ 	kern_return_t ResetDevice() LOCALONLY;
+-	IOPCIDevice* GetPCI() LOCALONLY;
+ };
+ 
+ #endif /* TinyGPUDriver_h */
+diff --git a/extra/usbgpu/tbgpu/installer/TinyGPUDriverExtension/TinyGPUDriverUserClient.cpp b/extra/usbgpu/tbgpu/installer/TinyGPUDriverExtension/TinyGPUDriverUserClient.cpp
+index 66713cc..ce198d8 100644
+--- a/extra/usbgpu/tbgpu/installer/TinyGPUDriverExtension/TinyGPUDriverUserClient.cpp
++++ b/extra/usbgpu/tbgpu/installer/TinyGPUDriverExtension/TinyGPUDriverUserClient.cpp
+@@ -2,190 +2,211 @@
+ #include "TinyGPUDriver.h"
+ #include <DriverKit/DriverKit.h>
+ #include <DriverKit/OSSharedPtr.h>
+-#include <PCIDriverKit/PCIDriverKit.h>
++#include "../Shared/tinygpu_dma_abi.h"
+ 
+-struct TinyGPUDriverUserClient_IVars
+-{
+-	OSSharedPtr<TinyGPUDriver> provider = nullptr;
++static_assert((int)TinyGPURPC::PrepareDMAV2 == (int)TG_PREPARE_V2);
++static_assert((int)TinyGPURPC::ReleaseDMA == (int)TG_RELEASE_DMA);
++static_assert((int)TinyGPURPC::DMAVersion == (int)TG_DMA_VERSION);
+ 
+-	TinyGPUCreateDMAResp *dmas = nullptr;
+-	size_t dmaCount = 0;
+-	size_t dmaCap = 0;
++#include "TinyGPUDMAParts.hpp"
+ 
+-	int ensureDMACap(size_t need)
+-	{
+-		// not thread-safe
+-		if (need <= dmaCap) return 0;
+-
+-		size_t newCap = dmaCap ? dmaCap * 2 : 16;
+-		while (newCap < need) newCap *= 2;
+-
+-		auto *newArr = IONewZero(TinyGPUCreateDMAResp, newCap);
+-		if (!newArr) return -kIOReturnNoMemory;
+-
+-		if (dmas && dmaCount) {
+-			memcpy(newArr, dmas, dmaCount * sizeof(TinyGPUCreateDMAResp));
+-		}
+-
+-		IOSafeDeleteNULL(dmas, TinyGPUCreateDMAResp, dmaCap);
+-		dmas = newArr;
+-		dmaCap = newCap;
+-		return 0;
+-	}
++// Following ExternalMethod and CopyClientMemoryForType on the unmodified,
++// serial default user-client dispatch queue also serializes Stop.
++struct TinyGPUDriverUserClient_IVars {
++  OSSharedPtr<TinyGPUDriver> provider;
++  Allocation *head = nullptr;
++  uint64_t nextHandle = 1;
+ };
+ 
+-bool TinyGPUDriverUserClient::init()
+-{
+-	auto ok = super::init();
+-	if (!ok) return false;
+-
+-	ivars = IONewZero(TinyGPUDriverUserClient_IVars, 1);
+-	if (!ivars) return false;
+-	return true;
++static void endSession(TinyGPUDriverUserClient *client, TinyGPUDriverUserClient_IVars *state) {
++  if (state->provider.get()) {
++    state->provider->EndSession(client, state->head);
++    state->head = nullptr;
++    state->provider.reset();
++  }
+ }
+ 
+-void TinyGPUDriverUserClient::free()
+-{
+-	if (ivars) {
+-		IOSafeDeleteNULL(ivars, TinyGPUDriverUserClient_IVars, 1);
+-	}
+-	super::free();
++bool TinyGPUDriverUserClient::init() {
++  if (!super::init()) return false;
++  ivars = new TinyGPUDriverUserClient_IVars();
++  return ivars != nullptr;
+ }
+ 
+-kern_return_t TinyGPUDriverUserClient::Start_Impl(IOService* in_provider)
+-{
+-	kern_return_t err = kIOReturnSuccess;
+-	if (!in_provider) {
+-		os_log(OS_LOG_DEFAULT, "tinygpu: provider is null");
+-		err = kIOReturnBadArgument;
+-		goto error;
+-	}
+-
+-	err = Start(in_provider, SUPERDISPATCH);
+-	if (err) {
+-		os_log(OS_LOG_DEFAULT, "tinygpu: failed to start super (%d)", err);
+-		goto error;
+-	}
+-
+-	ivars->provider = OSSharedPtr(OSDynamicCast(TinyGPUDriver, in_provider), OSRetain);
+-	return 0;
+-
+-error:
+-	ivars->provider.reset();
+-	return err;
++void TinyGPUDriverUserClient::free() {
++  if (ivars) {
++    endSession(this, ivars);
++    delete ivars;
++    ivars = nullptr;
++  }
++  super::free();
+ }
+ 
+-kern_return_t TinyGPUDriverUserClient::Stop_Impl(IOService* in_provider)
+-{
+-	// release all DMA allocations for this client
+-	if (ivars) {
+-		for (size_t i = 0; i < ivars->dmaCount; i++) {
+-			auto &d = ivars->dmas[i];
+-			if (d.dmaCmd) {
+-				d.dmaCmd->CompleteDMA(kIODMACommandCompleteDMANoOptions);
+-				d.dmaCmd->release();
+-				d.dmaCmd = nullptr;
+-			}
+-		}
+-		ivars->dmaCount = 0;
+-		IOSafeDeleteNULL(ivars->dmas, TinyGPUCreateDMAResp, ivars->dmaCap);
+-		ivars->dmas = nullptr;
+-		ivars->provider.reset();
+-	}
+-
+-	return Stop(in_provider, SUPERDISPATCH);
++kern_return_t TinyGPUDriverUserClient::Start_Impl(IOService *provider) {
++  TinyGPUDriver *driver = OSDynamicCast(TinyGPUDriver, provider);
++  if (!driver) return kIOReturnBadArgument;
++  kern_return_t err = Start(provider, SUPERDISPATCH);
++  if (!err) err = driver->BeginSession(this);
++  if (!err) ivars->provider = OSSharedPtr(driver, OSRetain);
++  return err;
+ }
+ 
+-kern_return_t TinyGPUDriverUserClient::ExternalMethod(uint64_t selector, IOUserClientMethodArguments* args, const IOUserClientMethodDispatch* in_dispatch, OSObject* in_target, void* in_reference)
+-{
+-	kern_return_t err = 0;
+-
+-	os_log(OS_LOG_DEFAULT, "tinygpu: rpc (%llu) in:%d, out:%d", selector, args->scalarInputCount, args->scalarOutputCount);
+-
+-	if (selector == TinyGPURPC::ReadCfg) {
+-		if (args->scalarInputCount != 2 or args->scalarOutputCount < 1) return kIOReturnBadArgument;
+-
+-		uint32_t off = uint32_t(args->scalarInput[0]);
+-		uint32_t size = uint32_t(args->scalarInput[1]);
+-
+-		uint32_t val = 0;
+-		err = ivars->provider->CfgRead(off, size, &val);
+-		os_log(OS_LOG_DEFAULT, "tinygpu: read cfg off:%x sz:%d, val:%x", off, size, val);
+-
+-		if (!err) {
+-			args->scalarOutput[0] = val;
+-			args->scalarOutputCount = 1;
+-		}
+-		return err;
+-	} else if (selector == TinyGPURPC::WriteCfg) {
+-		if (args->scalarInputCount != 3) return kIOReturnBadArgument;
+-
+-		uint32_t off = uint32_t(args->scalarInput[0]);
+-		uint32_t size = uint32_t(args->scalarInput[1]);
+-		uint32_t val = uint32_t(args->scalarInput[2]);
+-
+-		os_log(OS_LOG_DEFAULT, "tinygpu: wr cfg off:%x sz:%d, val:%x", off, size, val);
+-		return ivars->provider->CfgWrite(off, size, val);
+-	} else if (selector == TinyGPURPC::Reset) {
+-		os_log(OS_LOG_DEFAULT, "tinygpu: reset");
+-		return ivars->provider->ResetDevice();
+-	} else if (selector == TinyGPURPC::PrepareDMA) {
+-		// both input and output buffers must be >= 4097 bytes for IOMemoryDescriptor
+-		if (!args->structureInputDescriptor || !args->structureOutputDescriptor) {
+-			os_log(OS_LOG_DEFAULT, "tinygpu: PrepareDMA requires buffers >= 4097 bytes");
+-			return kIOReturnBadArgument;
+-		}
+-		if (ivars->ensureDMACap(ivars->dmaCount + 1)) return kIOReturnNoMemory;
+-
+-		uint64_t size = 0;
+-		args->structureInputDescriptor->GetLength(&size);
+-
+-		IODMACommand* dmaCmd = nullptr;
+-		IOAddressSegment segments[32];
+-		uint32_t segCount = 32;
+-		err = ivars->provider->SetupDMA(args->structureInputDescriptor, size, &dmaCmd, segments, &segCount);
+-		if (err) return err;
+-
+-		// write physical addresses to output: [addr0, len0, addr1, len1, ..., 0, 0]
+-		IOMemoryMap* outMap = nullptr;
+-		err = args->structureOutputDescriptor->CreateMapping(0, 0, 0, 0, 0, &outMap);
+-		if (err || !outMap) { os_log(OS_LOG_DEFAULT, "tinygpu: output map failed err=%d", err); dmaCmd->release(); return err; }
+-
+-		uint64_t* out = (uint64_t*)outMap->GetAddress();
+-		for (uint32_t i = 0; i < segCount; i++) { out[i * 2] = segments[i].address; out[i * 2 + 1] = segments[i].length; }
+-		out[segCount * 2] = 0; out[segCount * 2 + 1] = 0;
+-		outMap->release();
+-
+-		os_log(OS_LOG_DEFAULT, "tinygpu: PrepareDMA size=%llu segs=%u", size, segCount);
+-		ivars->dmas[ivars->dmaCount++] = {nullptr, dmaCmd};
+-		return kIOReturnSuccess;
+-	}
+-
+-	return kIOReturnUnsupported;
++kern_return_t TinyGPUDriverUserClient::Stop_Impl(IOService *provider) {
++  if (ivars) endSession(this, ivars);
++  return Stop(provider, SUPERDISPATCH);
+ }
+ 
+-kern_return_t IMPL(TinyGPUDriverUserClient, CopyClientMemoryForType)
+-{
+-	if (!memory) return kIOReturnBadArgument;
+-	if (!ivars->provider.get()) return kIOReturnNotAttached;
+-
+-	// bar handling, type is bar num
+-	if (type < 6) {
+-		uint32_t bar = (uint32_t)type;
+-		return ivars->provider->MapBar(bar, memory);
+-	}
++static kern_return_t registerAllocation(TinyGPUDriverUserClient_IVars *state,
++    IOMemoryDescriptor *source, uint64_t size, IOMemoryDescriptor *destination,
++    uint64_t destOffset, uint64_t destLength, bool legacy, uint64_t direction,
++    Allocation **outEntry, uint32_t *outCount) {
++  if (!size || size > TG_MAX_DMA_BYTES || destLength < 2 * sizeof(tg_dma_segment) ||
++      !state->nextHandle) return kIOReturnBadArgument;
++  const uint64_t maxTableBytes = (TG_MAX_DMA_SEGMENTS + (legacy ? 1ULL : 0ULL)) * sizeof(tg_dma_segment);
++  if (destLength > maxTableBytes) destLength = maxTableBytes;
++  IOMemoryMap *map = nullptr;
++  kern_return_t err = destination->CreateMapping(0, 0, destOffset, destLength, 0, &map);
++  if (err || !map) return err ? err : kIOReturnNoMemory;
++  uint64_t slots = destLength / sizeof(tg_dma_segment) - (legacy ? 1 : 0);
++  uint32_t capacity = slots > TG_MAX_DMA_SEGMENTS ? TG_MAX_DMA_SEGMENTS : (uint32_t)slots;
++  auto *table = reinterpret_cast<tg_dma_segment *>(map->GetAddress());
++  Allocation *entry = new Allocation{};
++  if (!table || !entry) err = kIOReturnNoMemory;
++  if (!err) err = prepareParts(state->provider.get(), source, size, entry, table, capacity, outCount, direction);
++  if (!err && legacy) table[*outCount] = {};
++  map->release();
++  if (err) {
++    if (entry) destroyEntry(entry);
++    return err;
++  }
++  entry->handle = state->nextHandle++;
++  entry->next = state->head;
++  state->head = entry;
++  *outEntry = entry;
++  return kIOReturnSuccess;
++}
+ 
+-	// dma handling, type is size
+-	if (ivars->ensureDMACap(ivars->dmaCount + 1)) {
+-		os_log(OS_LOG_DEFAULT, "tinygpu: cannot grow dma array");
+-		return kIOReturnNoMemory;
+-	}
++kern_return_t TinyGPUDriverUserClient::ReleaseAllocation(uint64_t handle) {
++  Allocation **link = &ivars->head;
++  while (*link && (*link)->handle != handle) link = &(*link)->next;
++  if (!*link || (*link)->legacyType) return kIOReturnNotFound;
++  Allocation *entry = *link;
++  kern_return_t err = finishParts(entry, false);
++  if (err) return err;
++  *link = entry->next;
++  destroyEntry(entry);
++  return kIOReturnSuccess;
++}
+ 
+-	TinyGPUCreateDMAResp buf{};
+-	kern_return_t err = ivars->provider->CreateDMA(type, &buf);
+-	if (err) return err;
++kern_return_t TinyGPUDriverUserClient::ExternalMethod(uint64_t selector, IOUserClientMethodArguments *args,
++    const IOUserClientMethodDispatch *, OSObject *, void *) {
++  if (!ivars || !ivars->provider.get()) return kIOReturnNotAttached;
++  if (!args) return kIOReturnBadArgument;
++  switch (selector) {
++    case TinyGPURPC::ReadCfg: {
++      if (args->scalarInputCount != 2 || args->scalarOutputCount < 1 ||
++          args->scalarInput[0] > UINT32_MAX || args->scalarInput[1] > UINT32_MAX) return kIOReturnBadArgument;
++      uint32_t value = 0;
++      kern_return_t err = ivars->provider->CfgRead((uint32_t)args->scalarInput[0], (uint32_t)args->scalarInput[1], &value);
++      args->scalarOutput[0] = value;
++      args->scalarOutputCount = 1;
++      return err;
++    }
++    case TinyGPURPC::WriteCfg:
++      if (args->scalarInputCount != 3 || args->scalarInput[0] > UINT32_MAX ||
++          args->scalarInput[1] > UINT32_MAX || args->scalarInput[2] > UINT32_MAX) return kIOReturnBadArgument;
++      return ivars->provider->CfgWrite((uint32_t)args->scalarInput[0], (uint32_t)args->scalarInput[1], (uint32_t)args->scalarInput[2]);
++    case TinyGPURPC::Reset:
++      if (args->scalarInputCount) return kIOReturnBadArgument;
++      return ivars->provider->ResetDevice();
++    case TinyGPURPC::DMAVersion:
++      if (args->scalarInputCount || args->scalarOutputCount < 1) return kIOReturnBadArgument;
++      args->scalarOutput[0] = TG_DMA_ABI;
++      args->scalarOutputCount = 1;
++      return kIOReturnSuccess;
++    case TinyGPURPC::FinishDMASession:
++      if (args->scalarInputCount) return kIOReturnBadArgument;
++      // Explicit all-queue-fenced acknowledgement; never invoked on peer EOF.
++      for (Allocation *e = ivars->head; e; e = e->next) {
++        kern_return_t result = finishParts(e, false);
++        if (result) return result;
++      }
++      clearList(ivars->head);
++      return kIOReturnSuccess;
++    case TinyGPURPC::ReleaseDMA:
++      if (args->scalarInputCount != 1) return kIOReturnBadArgument;
++      return ReleaseAllocation(args->scalarInput[0]);
++    case TinyGPURPC::PrepareDMA:
++    case TinyGPURPC::PrepareDMAV2:
++      break;
++    default:
++      return kIOReturnUnsupported;
++  }
++
++  const bool legacy = selector == TinyGPURPC::PrepareDMA;
++  auto *dest = args->structureOutputDescriptor;
++  uint64_t destLength = 0, size = 0;
++  if (!dest || dest->GetLength(&destLength)) return kIOReturnBadArgument;
++  IOMemoryDescriptor *source = nullptr;
++  uint64_t direction = kIOMemoryDirectionInOut;
++  if (legacy) {
++    source = args->structureInputDescriptor;
++    if (!source || args->scalarInputCount || source->GetLength(&size)) return kIOReturnBadArgument;
++    // XNU creates the legacy out-of-line input with kIODirectionOut and COW.
++    // Device-to-host sharing requires the explicit read/write v2 descriptor.
++    direction = kIOMemoryDirectionOut;
++  } else {
++    if (args->scalarInputCount != 2 || args->scalarOutputCount < 2) return kIOReturnBadArgument;
++    uint64_t base = args->scalarInput[0];
++    size = args->scalarInput[1];
++    if (!base || !size || base % IOVMPageSize || size % IOVMPageSize ||
++        size > TG_MAX_DMA_BYTES || base > UINT64_MAX - size) return kIOReturnBadArgument;
++    IOAddressSegment range = {base, size}; // VA in this IOUserClient owner's task only
++    kern_return_t err = CreateMemoryDescriptorFromClient(direction | kIOMemoryDisableCopyOnWrite, 1, &range, &source);
++    if (err || !source) return err ? err : kIOReturnNoMemory;
++  }
++  Allocation *entry = nullptr;
++  uint32_t count = 0;
++  kern_return_t err = registerAllocation(ivars, source, size, dest, 0, destLength,
++                                         legacy, direction, &entry, &count);
++  if (!legacy) {
++    source->release();
++    if (!err) {
++      args->scalarOutput[0] = entry->handle;
++      args->scalarOutput[1] = count;
++      args->scalarOutputCount = 2;
++    }
++  }
++  return err;
++}
+ 
+-	ivars->dmas[ivars->dmaCount++] = buf;
+-	*memory = buf.sharedBuf;
+-	return 0;
++kern_return_t IMPL(TinyGPUDriverUserClient, CopyClientMemoryForType) {
++  if (!memory || !options) return kIOReturnBadArgument;
++  *options = 0;
++  *memory = nullptr;
++  if (!ivars || !ivars->provider.get()) return kIOReturnNotAttached;
++  if (type < 6) return ivars->provider->MapBar((uint32_t)type, memory);
++
++  // Original map-by-size ABI reserves the second host page for metadata.
++  if (type < 2 * IOVMPageSize || type % IOVMPageSize || type > TG_MAX_DMA_BYTES) return kIOReturnBadArgument;
++  for (auto *e = ivars->head; e; e = e->next) {
++    if (e->legacyType == type) {
++      e->legacyBuffer->retain();
++      *memory = e->legacyBuffer;
++      return kIOReturnSuccess;
++    }
++  }
++  IOBufferMemoryDescriptor *buffer = nullptr;
++  kern_return_t err = IOBufferMemoryDescriptor::Create(kIOMemoryDirectionInOut, type, IOVMPageSize, &buffer);
++  if (err || !buffer) return err ? err : kIOReturnNoMemory;
++  err = buffer->SetLength(type);
++  Allocation *entry = nullptr;
++  uint32_t count = 0;
++  if (!err) err = registerAllocation(ivars, buffer, type, buffer, IOVMPageSize, IOVMPageSize, true,
++                                      kIOMemoryDirectionInOut, &entry, &count);
++  if (err) { buffer->release(); return err; }
++  entry->legacyType = type;
++  entry->legacyBuffer = buffer;
++  buffer->retain(); // CopyClientMemoryForType transfers this reference to the caller.
++  *memory = buffer;
++  return kIOReturnSuccess;
+ }
+diff --git a/extra/usbgpu/tbgpu/installer/TinyGPUDriverExtension/TinyGPUDriverUserClient.iig b/extra/usbgpu/tbgpu/installer/TinyGPUDriverExtension/TinyGPUDriverUserClient.iig
+index b2efe6e..a77a77f 100644
+--- a/extra/usbgpu/tbgpu/installer/TinyGPUDriverExtension/TinyGPUDriverUserClient.iig
++++ b/extra/usbgpu/tbgpu/installer/TinyGPUDriverExtension/TinyGPUDriverUserClient.iig
+@@ -8,7 +8,11 @@ enum TinyGPURPC
+ 	ReadCfg,
+ 	WriteCfg,
+ 	Reset,
+-	PrepareDMA,
++	PrepareDMA,       // Legacy separate output with a terminating zero pair
++	PrepareDMAV2,     // Scalars: client VA, size. Output: handle, count + segment buffer
++	ReleaseDMA,       // Scalar: completed allocation handle
++	DMAVersion,
++	FinishDMASession, // Explicit acknowledgement that all device queues have completed
+ };
+ 
+ class TinyGPUDriverUserClient : public IOUserClient
+@@ -22,6 +26,8 @@ public:
+ 
+ 	virtual kern_return_t ExternalMethod(uint64_t in_selector, IOUserClientMethodArguments* in_arguments, const IOUserClientMethodDispatch* in_dispatch, OSObject* in_target, void* in_reference) final;
+ 
++	kern_return_t ReleaseAllocation(uint64_t handle) LOCALONLY;
++
+ 	virtual kern_return_t CopyClientMemoryForType(
+ 		uint64_t type, uint64_t *options, IOMemoryDescriptor **memory) final;
+ };

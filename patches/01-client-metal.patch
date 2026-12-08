@@ -1,0 +1,2261 @@
+diff --git a/extra/usbgpu/tbgpu/bridge/metal_dma.h b/extra/usbgpu/tbgpu/bridge/metal_dma.h
+new file mode 100644
+index 0000000..8e508ca
+--- /dev/null
++++ b/extra/usbgpu/tbgpu/bridge/metal_dma.h
+@@ -0,0 +1,28 @@
++#pragma once
++#include <stddef.h>
++#include <stdint.h>
++#ifdef __cplusplus
++extern "C" {
++#endif
++/* Wraps caller-owned, host-page-aligned shared storage. Fence both GPUs before destroy/unmap.
++ * Returns an opaque owner, or NULL on allocation/validation failure. */
++void *tg_metal_wrap(void *addr, size_t bytes);
++void tg_metal_destroy(void *owner);
++/* Borrowed id<MTLBuffer>, valid only while owner lives. */
++void *tg_metal_buffer(void *owner);
++/* Benchmark helpers. Allocate a Metal-private peer lazily. 0 = success, errno on failure. */
++int tg_metal_fill_private(void *owner, unsigned char value);
++int tg_metal_copy(void *owner, int private_to_shared);
++/* Region offsets are bytes within the shared slab and its private peer. */
++int tg_metal_copy_range(void *owner, int to_shared, size_t offset, size_t length);
++int tg_metal_fill_private_range(void *owner, uint8_t value, size_t offset, size_t length);
++/* On success, each ticket must be consumed exactly once by tg_metal_wait. */
++int tg_metal_enqueue(void *owner, int to_shared, size_t offset, size_t length, void **ticket);
++int tg_metal_wait(void *ticket);
++void *tg_metal_private(void *owner, size_t length);
++void tg_metal_private_destroy(void *buffer);
++int tg_metal_peer_blit(void *owner, void *peer, int to_shared, size_t shared_offset,
++                       size_t peer_offset, size_t length, void **ticket);
++#ifdef __cplusplus
++}
++#endif
+diff --git a/extra/usbgpu/tbgpu/bridge/metal_dma.m b/extra/usbgpu/tbgpu/bridge/metal_dma.m
+new file mode 100644
+index 0000000..3e2decb
+--- /dev/null
++++ b/extra/usbgpu/tbgpu/bridge/metal_dma.m
+@@ -0,0 +1,101 @@
++#import <Foundation/Foundation.h>
++#import <Metal/Metal.h>
++#include <errno.h>
++#include <unistd.h>
++#include "metal_dma.h"
++
++@interface TGMetalOwner : NSObject
++@property(strong) id<MTLDevice> device;
++@property(strong) id<MTLCommandQueue> queue;
++@property(strong) id<MTLBuffer> shared;
++@property(strong) id<MTLBuffer> peer;
++@end
++@implementation TGMetalOwner
++@end
++
++void *tg_metal_wrap(void *addr, size_t bytes) {
++  @autoreleasepool {
++    size_t page = (size_t)getpagesize();
++    if (!addr || !bytes || (uintptr_t)addr % page || bytes % page) return NULL;
++    TGMetalOwner *owner = [TGMetalOwner new];
++    owner.device = MTLCreateSystemDefaultDevice();
++    if (!owner.device.hasUnifiedMemory || bytes > owner.device.maxBufferLength) return NULL;
++    owner.shared = [owner.device newBufferWithBytesNoCopy:addr length:bytes
++                                                  options:MTLResourceStorageModeShared deallocator:nil];
++    if (!owner.shared || owner.shared.contents != addr) return NULL;
++    return (__bridge_retained void *)owner;
++  }
++}
++void tg_metal_destroy(void *owner) { if (owner) CFBridgingRelease(owner); }
++void *tg_metal_buffer(void *ref) { return (__bridge void *)((__bridge TGMetalOwner *)ref).shared; }
++
++static int encode(TGMetalOwner *owner, id<MTLBuffer> peer, int mode, uint8_t value,
++                  size_t sharedOffset, size_t peerOffset, size_t length, void **ticket) {
++  if (!ticket) return EINVAL;
++  *ticket = NULL;
++  if (!owner || !length || sharedOffset > owner.shared.length || length > owner.shared.length-sharedOffset) return EINVAL;
++  if (!peer) {
++    if (!owner.peer) owner.peer = [owner.device newBufferWithLength:owner.shared.length options:MTLResourceStorageModePrivate];
++    peer = owner.peer;
++  }
++  if (!peer) return ENOMEM;
++  if (peerOffset > peer.length || length > peer.length-peerOffset) return EINVAL;
++  if (!owner.queue) owner.queue = [owner.device newCommandQueue];
++  id<MTLCommandBuffer> buffer = [owner.queue commandBuffer];
++  id<MTLBlitCommandEncoder> blit = [buffer blitCommandEncoder];
++  if (!blit) return EIO;
++  if (mode == 2) [blit fillBuffer:peer range:NSMakeRange(peerOffset, length) value:value];
++  else if (mode == 1) [blit copyFromBuffer:peer sourceOffset:peerOffset toBuffer:owner.shared destinationOffset:sharedOffset size:length];
++  else [blit copyFromBuffer:owner.shared sourceOffset:sharedOffset toBuffer:peer destinationOffset:peerOffset size:length];
++  [blit endEncoding];
++  [buffer commit];
++  *ticket = (__bridge_retained void *)buffer;
++  return 0;
++}
++
++int tg_metal_wait(void *ticket) {
++  @autoreleasepool {
++    if (!ticket) return EINVAL;
++    id<MTLCommandBuffer> command = (__bridge_transfer id<MTLCommandBuffer>)ticket;
++    [command waitUntilCompleted];
++    return command.status == MTLCommandBufferStatusCompleted ? 0 : EIO;
++  }
++}
++int tg_metal_enqueue(void *ref, int to_shared, size_t offset, size_t length, void **ticket) {
++  @autoreleasepool { return encode((__bridge TGMetalOwner *)ref, nil, !!to_shared, 0, offset, offset, length, ticket); }
++}
++int tg_metal_copy_range(void *ref, int to_shared, size_t offset, size_t length) {
++  void *ticket = NULL;
++  int rc = tg_metal_enqueue(ref, to_shared, offset, length, &ticket);
++  return rc ? rc : tg_metal_wait(ticket);
++}
++int tg_metal_fill_private_range(void *ref, uint8_t value, size_t offset, size_t length) {
++  @autoreleasepool {
++    void *ticket = NULL;
++    int rc = encode((__bridge TGMetalOwner *)ref, nil, 2, value, offset, offset, length, &ticket);
++    return rc ? rc : tg_metal_wait(ticket);
++  }
++}
++int tg_metal_fill_private(void *ref, uint8_t value) {
++  return tg_metal_fill_private_range(ref, value, 0, ((__bridge TGMetalOwner *)ref).shared.length);
++}
++int tg_metal_copy(void *ref, int to_shared) {
++  return tg_metal_copy_range(ref, to_shared, 0, ((__bridge TGMetalOwner *)ref).shared.length);
++}
++void *tg_metal_private(void *ref, size_t length) {
++  @autoreleasepool {
++    TGMetalOwner *owner = (__bridge TGMetalOwner *)ref;
++    if (!length || length > owner.device.maxBufferLength) return NULL;
++    id<MTLBuffer> peer = [owner.device newBufferWithLength:length options:MTLResourceStorageModePrivate];
++    return (__bridge_retained void *)peer;
++  }
++}
++void tg_metal_private_destroy(void *buffer) { if (buffer) CFBridgingRelease(buffer); }
++int tg_metal_peer_blit(void *ref, void *peer, int to_shared, size_t shared_offset,
++                       size_t peer_offset, size_t length, void **ticket) {
++  @autoreleasepool {
++    if (!peer) return EINVAL;
++    return encode((__bridge TGMetalOwner *)ref, (__bridge id<MTLBuffer>)peer, !!to_shared, 0,
++                  shared_offset, peer_offset, length, ticket);
++  }
++}
+diff --git a/extra/usbgpu/tbgpu/bridge/metal_dma.py b/extra/usbgpu/tbgpu/bridge/metal_dma.py
+new file mode 100644
+index 0000000..4104e3a
+--- /dev/null
++++ b/extra/usbgpu/tbgpu/bridge/metal_dma.py
+@@ -0,0 +1,53 @@
++"""A zero-copy AMD allocation with a borrowed MTLBuffer and byte offset into its persistent backing."""
++import ctypes as C
++import functools
++import os
++from pathlib import Path
++
++@functools.lru_cache(maxsize=1)
++def library():
++  lib = C.CDLL(os.getenv('TINYGPU_METAL_LIB', str(Path(__file__).resolve().parents[2]/'build/libtinygpu_metal.dylib')))
++  for name, args, ret in [
++      ("wait",[C.c_void_p],C.c_int), ("private",[C.c_void_p,C.c_size_t],C.c_void_p),
++      ("private_destroy",[C.c_void_p],None),
++      ("peer_blit",[C.c_void_p,C.c_void_p,C.c_int,C.c_size_t,C.c_size_t,C.c_size_t,C.POINTER(C.c_void_p)],C.c_int),
++      ("wrap", [C.c_void_p, C.c_size_t], C.c_void_p), ("destroy", [C.c_void_p], None),
++      ("buffer", [C.c_void_p], C.c_void_p), ("copy", [C.c_void_p, C.c_int], C.c_int),
++      ("fill_private", [C.c_void_p, C.c_ubyte], C.c_int),
++      ("copy_range", [C.c_void_p,C.c_int,C.c_size_t,C.c_size_t], C.c_int),
++      ("fill_private_range", [C.c_void_p,C.c_ubyte,C.c_size_t,C.c_size_t], C.c_int)]:
++    fn = getattr(lib, 'tg_metal_'+name)
++    fn.argtypes, fn.restype = args, ret
++  return lib
++
++class MetalDMA:
++  """External Metal work on this range must complete before close(). Use (mtlbuffer, offset, size) as a binding."""
++  def __init__(self, dev, size):
++    dev.iface.pci_dev.session.require_hardware_rw_dma()
++    self.dev, self.lib = dev, library()
++    self.buf = dev.iface.alloc(size, host=True)
++    self.shared_owner = hasattr(self.buf.meta,'arena_shard')
++    try:
++      if self.shared_owner:
++        self.owner,self.offset = dev.iface.host_arena.metal(self.buf,self.lib)
++      else:
++        self.owner,self.offset = self.lib.tg_metal_wrap(self.buf.cpu_view().addr,self.buf.size),0
++        if not self.owner: raise MemoryError("Metal could not wrap the AMD shared allocation")
++      self.size = size
++    except BaseException:
++      dev.iface.free(self.buf)
++      raise
++  @property
++  def mtlbuffer(self): return self.lib.tg_metal_buffer(self.owner)
++  def blit(self, to_shared):
++    if rc := self.lib.tg_metal_copy_range(self.owner,int(to_shared),self.offset,self.size): raise OSError(rc,"Metal blit failed")
++  def fill_private(self, value):
++    if rc := self.lib.tg_metal_fill_private_range(self.owner,value,self.offset,self.size): raise OSError(rc,"Metal fill failed")
++  def close(self):
++    if self.owner:
++      self.dev.allocator.host_access_sync(self.buf)
++      if not self.shared_owner: self.lib.tg_metal_destroy(self.owner)
++      self.owner = None
++      self.dev.iface.free(self.buf)
++  def __enter__(self): return self
++  def __exit__(self, *exc): self.close()
+diff --git a/extra/usbgpu/tbgpu/bridge/metal_pipeline.py b/extra/usbgpu/tbgpu/bridge/metal_pipeline.py
+new file mode 100644
+index 0000000..e5c1090
+--- /dev/null
++++ b/extra/usbgpu/tbgpu/bridge/metal_pipeline.py
+@@ -0,0 +1,153 @@
++"""Move distinct Metal private regions through AMD VRAM using owned shared staging slots."""
++import ctypes as C
++from contextlib import ExitStack
++from dataclasses import dataclass
++from metal_dma import MetalDMA, library
++
++class Ticket:
++  def __init__(self, ticket): self.ticket = ticket
++  def wait(self):
++    if self.ticket:
++      owned,self.ticket = self.ticket,None
++      if rc := library().tg_metal_wait(owned): raise OSError(rc,"Metal command buffer failed")
++
++def peer_blit(alias, peer, to_shared, peer_offset):
++  ticket = C.c_void_p()
++  rc = alias.lib.tg_metal_peer_blit(alias.owner, peer, int(to_shared), alias.offset, peer_offset, alias.size, C.byref(ticket))
++  if rc: raise OSError(rc,"Metal peer blit")
++  return Ticket(ticket)
++
++@dataclass
++class Slot:
++  ingress: MetalDMA
++  egress: MetalDMA
++  vram: object
++  args: object = None
++  seq: int = 0
++  index: int = 0
++  input_ticket: Ticket | None = None
++  output_ticket: Ticket | None = None
++
++class MetalRoundTrip:
++  """Exclusive AMD submission scope. Call run with disjoint, sufficiently large Metal buffers on the same device."""
++  def __init__(self, dev, size, depth=2, compute_return=False):
++    if depth < 1 or size <= 0: raise ValueError("Positive depth and block size required")
++    if compute_return and size % 4096: raise ValueError("Compute return requires 4 KiB-aligned block size")
++    self.dev,self.size,self.slots,self.stack = dev,size,[],ExitStack()
++    self.compute_return,self.seq,self.program = compute_return,0,None
++    self.upload_pending = 0
++    self.closed = self.failed = False
++    dev.synchronize()
++    self.upload,self.complete = dev.new_signal(),dev.new_signal()
++    try:
++      if compute_return:
++        from tinygrad.device import TinyELF
++        from tinygrad.runtime.support.compiler_amd import compile_hip
++        source = """typedef unsigned int u4 __attribute__((ext_vector_type(4)));
++        extern "C" __attribute__((global)) void stream_return(u4 *out, const u4 *in) {
++          unsigned int i = __builtin_amdgcn_workgroup_id_x()*256 + __builtin_amdgcn_workitem_id_x();
++          out[i] = in[i];
++        }"""
++        self.program = dev.runtime(TinyELF(lib=compile_hip(source,dev.arch),name="stream_return",target=dev.renderer.target,signature=()))
++      for _ in range(depth):
++        src = self.stack.enter_context(MetalDMA(dev,size))
++        dst = self.stack.enter_context(MetalDMA(dev,size))
++        buf = dev.iface.alloc(size,force_devmem=True)
++        self.stack.callback(dev.iface.free,buf)
++        slot = Slot(src,dst,buf)
++        if self.program:
++          args = dev.iface.alloc(self.program.kernargs_alloc_size,host=True)
++          self.stack.callback(dev.iface.free,args)
++          slot.args = self.program.fill_kernargs((dst.buf,buf),kernargs=args)
++        self.slots.append(slot)
++    except BaseException:
++      self.stack.close()
++      raise
++
++  def _output(self, slot, dst):
++    if slot.seq:
++      self.complete.wait(slot.seq)
++      slot.output_ticket = peer_blit(slot.egress,dst,False,slot.index*self.size)
++      slot.seq = 0
++
++  def run(self, source, dest, blocks):
++    if self.closed or self.failed: raise RuntimeError("Pipeline closed or failed; retire it before reuse")
++    src = source.value if isinstance(source, C.c_void_p) else source
++    dst = dest.value if isinstance(dest, C.c_void_p) else dest
++    if not src or not dst or src == dst: raise ValueError("Pass distinct, non-null private Metal buffers")
++    if type(blocks) is not int or not 0 < blocks < (1 << 31) or blocks*self.size >= 1 << (8*C.sizeof(C.c_size_t)):
++      raise ValueError("Block count or byte range exceeds the fence/address range")
++    self.dev.synchronize()
++    # The SDMA/PM4 fences write 32-bit values. Rotate only at a clean run boundary
++    # after all previous Metal tickets and AMD completions have been consumed.
++    if self.seq + blocks >= 1 << 31:
++      self.upload,self.complete = self.dev.new_signal(),self.dev.new_signal()
++      self.seq = self.upload_pending = 0
++    try: self._run(source,dest,blocks)
++    except BaseException:
++      self.failed = True
++      self._retain()
++      raise
++
++  def _run(self, source, dest, blocks):
++    for index in range(blocks):
++      slot = self.slots[index % len(self.slots)]
++      self._output(slot,dest)
++      slot.input_ticket = peer_blit(slot.ingress,source,True,index*self.size)
++      slot.input_ticket.wait()
++      if slot.output_ticket: slot.output_ticket.wait()
++      self.seq += 1
++      slot.index = index
++      q = self.dev.hw_copy_queue_t().copy(slot.vram,slot.ingress.buf,self.size)
++      if self.compute_return:
++        q.signal(self.upload,self.seq)
++        self.upload_pending = self.seq
++        q.submit(self.dev)
++        cq = self.dev.hw_compute_queue_t().wait(self.upload,self.seq).memory_barrier()
++        final = cq.exec(self.program,slot.args,(self.size//4096,1,1),(256,1,1)).signal(self.complete,self.seq)
++      else:
++        final = q.copy(slot.egress.buf,slot.vram,self.size).signal(self.complete,self.seq)
++      # A transport exception can occur after the device observed a doorbell.
++      # Reserve the exact fence before publication; a never-published fence fails closed.
++      slot.seq = self.seq
++      final.submit(self.dev)
++      if len(self.slots) == 1:
++        self._output(slot,dest)
++        slot.output_ticket.wait()
++    for slot in self.slots: self._output(slot,dest)
++    for slot in self.slots:
++      if slot.output_ticket: slot.output_ticket.wait()
++
++  def _retain(self):
++    # In particular, keep signal objects out of tinygrad's signal pool while DMA completion is ambiguous.
++    if not hasattr(self.dev,'_unretired_metal_pipelines'): self.dev._unretired_metal_pipelines = set()
++    self.dev._unretired_metal_pipelines.add(self)
++
++  def close(self):
++    if self.closed: return
++    gpu_error = None
++    try:
++      if self.upload_pending: self.upload.wait(self.upload_pending)
++      # All values of complete are written by one FIFO (compute OR SDMA).
++      if pending := max((s.seq for s in self.slots), default=0): self.complete.wait(pending)
++    except BaseException as exc:
++      gpu_error = exc
++
++    metal_errors = []
++    for slot in self.slots:
++      for ticket in (slot.input_ticket,slot.output_ticket):
++        if ticket:
++          try: ticket.wait()
++          except OSError as exc: metal_errors.append(exc)  # Metal command has reached a terminal state.
++    if gpu_error is not None:
++      self.failed = True
++      self._retain()
++      if self.dev.error_state is None: self.dev.error_state = gpu_error
++      raise gpu_error
++    self.closed = True
++    try: self.stack.close()
++    finally:
++      if hasattr(self.dev,'_unretired_metal_pipelines'): self.dev._unretired_metal_pipelines.discard(self)
++    if metal_errors: raise metal_errors[0]
++  def __enter__(self): return self
++  def __exit__(self,*exc): self.close()
+diff --git a/tinygrad/runtime/ops_amd.py b/tinygrad/runtime/ops_amd.py
+index 38feba3..a1d4cfc 100644
+--- a/tinygrad/runtime/ops_amd.py
++++ b/tinygrad/runtime/ops_amd.py
+@@ -407,6 +407,7 @@ class AMDComputeQueue(HWQueue):
+     return self
+ 
+   def _submit(self, dev:AMDDevice):
++    if not len(self._q) and getattr(dev.iface, 'tinygpu_submit', False): return
+     cmds = self.indirect_cmd if dev == self.binded_device else self._q
+     # WORKAROUND: PACKET3_PRED_EXEC doesn't work in rings, only in IBs, create a fake IB inside a ring to work around that
+     if self.dev.xccs > 1 and dev != self.binded_device:
+@@ -454,6 +455,7 @@ class AMDComputeAQLQueue(AMDComputeQueue):
+     return self
+ 
+   def _submit(self, dev:AMDDevice):
++    if not len(self._q) and getattr(dev.iface, 'tinygpu_submit', False): return
+     cmds = self._cmds if dev == self.binded_device else self._prep_aql(self._q, dev.pm4_ibs.offset(dev.pm4_ib_alloc.alloc(len(self._q) * 4, 16)))
+     aql_bytes = b''.join(bytes(c) if isinstance(c, hsa.hsa_kernel_dispatch_packet_t) else c for c in cmds)
+ 
+@@ -468,12 +470,14 @@ class AMDCopyQueue(HWQueue):
+   def __init__(self, dev, max_copy_size=0x40000000, queue_idx=0):
+     self.dev, self.sdma, self.internal_cmd_sizes, self.max_copy_size, self.queue_idx = dev, dev.sdma, [], max_copy_size, queue_idx
+     super().__init__()
++    self._operands, self._ib_done = [], None
+ 
+   def q(self, *arr):
+     super().q(*arr)
+     self.internal_cmd_sizes.append(len(arr))
+ 
+   def copy(self, dest:HCQBuffer, src:HCQBuffer, copy_size:int):
++    self._operands.extend((dest,src))
+     copied, copy_commands = 0, (copy_size + self.max_copy_size - 1) // self.max_copy_size
+ 
+     for _ in range(copy_commands):
+@@ -486,6 +490,7 @@ class AMDCopyQueue(HWQueue):
+     return self
+ 
+   def signal(self, signal:AMDSignal, value:sint=0):
++    self._operands.append(signal)
+     fence_flags = self.sdma.SDMA_PKT_FENCE_HEADER_MTYPE(3) if self.dev.target[0] != 9 else 0
+     self.q(self.sdma.SDMA_OP_FENCE | fence_flags, *data64_le(signal.value_addr), value)
+ 
+@@ -495,34 +500,113 @@ class AMDCopyQueue(HWQueue):
+     return self
+ 
+   def wait(self, signal:AMDSignal, value:sint=0):
++    self._operands.append(signal)
+     self.q(self.sdma.SDMA_OP_POLL_REGMEM | self.sdma.SDMA_PKT_POLL_REGMEM_HEADER_FUNC(WAIT_REG_MEM_FUNCTION_GEQ) | \
+            self.sdma.SDMA_PKT_POLL_REGMEM_HEADER_MEM_POLL(1), *data64_le(signal.value_addr), value, 0xffffffff,
+            self.sdma.SDMA_PKT_POLL_REGMEM_DW5_INTERVAL(0x04) | self.sdma.SDMA_PKT_POLL_REGMEM_DW5_RETRY_COUNT(0xfff))
+     return self
+ 
+   def timestamp(self, signal:AMDSignal):
++    self._operands.append(signal)
+     self.q(self.sdma.SDMA_OP_TIMESTAMP | self.sdma.SDMA_PKT_TIMESTAMP_GET_HEADER_SUB_OP(self.sdma.SDMA_SUBOP_TIMESTAMP_GET_GLOBAL),
+            *data64_le(signal.timestamp_addr))
+     return self
+ 
+   def write(self, b:HCQBuffer, val:sint, b64:bool=False):
++    self._operands.append(b)
+     self.q(self.sdma.SDMA_OP_WRITE, *data64_le(b.va_addr), 1 if b64 else 0, lo32(val), *([hi32(val)] if b64 else []))
+     return self
+ 
+   def bind(self, dev:AMDDevice):
+-    if not getenv("AMD_SDMA_BIND", 0) or not dev.is_am(): return
+-
+-    self.binded_device = dev
+-    self.hw_page = dev.allocator.alloc((qsz:=round_up(len(self._q), 8)) * 4, BufferSpec(cpu_access=True, nolru=True, uncached=True))
+-    hw_view = self.hw_page.cpu_view().view(fmt='I')
+-    for i in range(qsz): hw_view[i] = self._q[i] if i < len(self._q) else 0
++    from tinygrad.runtime.support.system import APLRemotePCIDevice
++    local = dev.target == (12,0,1) and isinstance(getattr(dev.iface,'pci_dev',None), APLRemotePCIDevice)
++    if not getenv("AMD_SDMA_BIND",int(local)) or not dev.is_am() or not len(self._q): return self
++    if self.binded_device is not None:
++      if self.binded_device is not dev: raise ValueError("An SDMA IB belongs to one device")
++      return self
++    if not local:
++      self.binded_device = dev
++      self.hw_page = dev.allocator.alloc((qsz:=round_up(len(self._q), 8)) * 4, BufferSpec(cpu_access=True, nolru=True, uncached=True))
++      hw_view = self.hw_page.cpu_view().view(fmt='I')
++      for i in range(qsz): hw_view[i] = self._q[i] if i < len(self._q) else 0
++
++      self.indirect_cmd = [self.sdma.SDMA_OP_INDIRECT | self.sdma.SDMA_PKT_INDIRECT_HEADER_VMID(0), *data64_le(self.hw_page.va_addr), qsz,
++                           *data64_le(0)]
++      self._q, self.cmd_sizes = hw_view, [len(self.indirect_cmd)]
++      return self
++    qsz = round_up(len(self._q), 8)
++    if qsz > self.sdma.SDMA_PKT_INDIRECT_IB_SIZE_ib_size_mask: return self  # keep direct submission for oversized streams
++    spec = BufferSpec(host=local,cpu_access=True,nolru=True,uncached=True)
++    page = dev.allocator.alloc(qsz*4,spec)
++    try:
++      view = page.cpu_view().view(size=qsz*4,fmt='I')
++      view[:qsz] = array.array('I', self._q) + array.array('I',[0])*(qsz-len(self._q))
++      done = dev.new_signal(value=0)
++      self.indirect_cmd = [self.sdma.SDMA_OP_INDIRECT | self.sdma.SDMA_PKT_INDIRECT_HEADER_VMID(0),
++                           *data64_le(page.va_addr),qsz,0,0]
++      self._ib_done, self._ib_serial = done, [0]
++      self._ib_finalizer = weakref.finalize(self, self._release_ib, dev, page, spec, done, self._ib_serial, self._operands)
++      # Driver/DART quarantine handles lost sessions. Never wait on unsubmitted graph kickoff signals at interpreter exit.
++      self._ib_finalizer.atexit = False
++      self.hw_page, self._q, self.binded_device = page,view,dev
++    except BaseException:
++      dev.allocator.free(page,page.size,spec)
++      raise
++    return self
+ 
+-    self.indirect_cmd = [self.sdma.SDMA_OP_INDIRECT | self.sdma.SDMA_PKT_INDIRECT_HEADER_VMID(0), *data64_le(self.hw_page.va_addr), qsz,
+-                         *data64_le(0)]
+-    self._q, self.cmd_sizes = hw_view, [len(self.indirect_cmd)]
++  @staticmethod
++  def _release_ib(dev, page, spec, done, serial, operands):
++    # The trailing ring fence is outside the IB: completion covers all prior fetches and writes.
++    if serial[0]:
++      try: done.wait(serial[0])
++      except Exception as e:
++        # A late hardware fence must never target a signal slot that has already been recycled.
++        if not hasattr(dev,"_failed_sdma_ibs"): dev._failed_sdma_ibs = []
++        dev._failed_sdma_ibs.append((page,done,operands))
++        if dev.error_state is None: dev.error_state = e
++        raise
++    dev.allocator.free(page,page.size,spec)
++    operands.clear()
++
++  def close(self):
++    if self._ib_done is not None: self._ib_finalizer()
++
++  def submit(self, dev, var_vals=None):
++    if self._ib_done is not None:
++      if dev is not self.binded_device or not self._ib_finalizer.alive: raise RuntimeError("SDMA IB is closed or belongs to another device")
++      if self._ib_serial[0]: self._ib_done.wait(self._ib_serial[0])
++    return super().submit(dev,var_vals)
++
++  def _submit_bound(self, dev, queue):
++    serial = self._ib_serial[0]+1
++    if serial > 0xffffffff:
++      self._ib_done.value = 0  # submit() has already waited for the previous 32-bit fence
++      serial = 1
++    fence_header = self.sdma.SDMA_OP_FENCE | (self.sdma.SDMA_PKT_FENCE_HEADER_MTYPE(3) if dev.target[0] != 9 else 0)
++    fence = [fence_header,*data64_le(self._ib_done.value_addr),serial]
++    n, start = queue.ring.nbytes//4, (queue.put_value%queue.ring.nbytes)//4
++    # The 6-DW INDIRECT must end on an 8-DW boundary and neither it nor the fence may straddle the ring end.
++    pad = (-(start+len(self.indirect_cmd))) & 7
++    if pad+len(self.indirect_cmd)+len(fence) > n-start: pad = n-start+2
++    words = array.array('I',[0])*pad + array.array('I',self.indirect_cmd+fence)
++    if len(words) >= n: raise RuntimeError("SDMA ring too small for indirect packet")
++    if queue.put_value+4*len(words)-queue.read_ptr[0] > queue.ring.nbytes:
++      deadline = time.monotonic()+2
++      while queue.put_value+4*len(words)-queue.read_ptr[0] > queue.ring.nbytes:
++        if dev.error_state is not None: raise dev.error_state
++        if time.monotonic() >= deadline: raise TimeoutError("No free space for SDMA INDIRECT packet")
++    first = min(len(words), n-start)
++    queue.ring[start:start+first] = words[:first]
++    if first < len(words): queue.ring[:len(words)-first] = words[first:]
++    queue.put_value += 4*len(words)
++    # If notifying a device fails, the packet may have been accepted. Never reuse its IB without the fence.
++    self._ib_serial[0] = serial
++    queue.signal_doorbell(dev)
+ 
+   def _submit(self, dev:AMDDevice):
++    if not len(self._q) and getattr(dev.iface, 'tinygpu_submit', False): return
+     sdma_queue = dev.sdma_queue(self.queue_idx)
++    if self._ib_done is not None: return self._submit_bound(dev,sdma_queue)
+     if self.binded_device == dev:
+       # An IB packet must end on a 8 DW boundary.
+       add = (8 - (((sdma_queue.put_value % 32) // 4) + len(self.indirect_cmd) % 8)) % 8
+@@ -532,6 +616,7 @@ class AMDCopyQueue(HWQueue):
+         cmds, cmd_sizes = [0, 0] + self.indirect_cmd, [8]
+     else: cmds, cmd_sizes = self._q, self.internal_cmd_sizes
+ 
++
+     tail_blit_dword = 0
+     for cmdsz in cmd_sizes:
+       if (tail_blit_dword + cmdsz) * 4 >= sdma_queue.ring.nbytes - sdma_queue.put_value % sdma_queue.ring.nbytes: break
+@@ -573,7 +658,9 @@ class AMDProgram(HCQProgram['AMDDevice']):
+       if typ == 5: image[apply_image_offset:apply_image_offset+8] = struct.pack('<q', rel_sym_offset - apply_image_offset + addent) # R_AMDGPU_REL64
+       else: raise RuntimeError(f"unknown AMD reloc {typ}")
+ 
+-    self.lib_gpu = self.dev.allocator.alloc(round_up(image.nbytes, 0x1000), buf_spec:=BufferSpec(nolru=True))
++    # Instruction images stay resident in VRAM even when small tensor data uses coherent host pages.
++    buf_spec, image_size = BufferSpec(nolru=True), round_up(image.nbytes,0x1000)
++    self.lib_gpu = dev.iface.alloc(image_size,force_devmem=True) if getattr(dev.allocator,"small_limit",0) else dev.allocator.alloc(image_size,buf_spec)
+     self.dev.allocator._copyin(self.lib_gpu, image)
+     self.dev.synchronize()
+ 
+@@ -641,17 +728,59 @@ class AMDProgram(HCQProgram['AMDDevice']):
+ 
+ class AMDAllocator(HCQAllocator['AMDDevice']):
+   def __init__(self, dev:AMDDevice):
+-    super().__init__(dev, copy_bufs=getattr(dev.iface, 'copy_bufs', None),
+-                     supports_copy_from_disk=dev.has_sdma_queue, supports_transfer=dev.has_sdma_queue and not dev.is_usb())
++    from tinygrad.runtime.support.system import APLRemotePCIDevice
++    self.tinygpu = isinstance(getattr(dev.iface,"pci_dev",None), APLRemotePCIDevice)
++    if self.tinygpu:
++      try: dev.iface.pci_dev.session.require_hardware_rw_dma()
++      except RuntimeError: self.tinygpu = False
++    self.small_limit = min(65536,max(0,getenv("TINYGPU_SMALL_MAX",65536))) if self.tinygpu else 0
++    self.synced_signal, self.synced_value = None, -1
++    self.copy_backing = None
++    copy_bufs = getattr(dev.iface, 'copy_bufs', None)
++    start = time.perf_counter_ns()
++    if self.tinygpu and copy_bufs is None and getenv("TINYGPU_COMBINE_STAGING",1):
++      from tinygrad.runtime.support.tinygpu_transport import RPCError
++      try: self.copy_backing = dev.iface.alloc(64 << 20,host=True,arena=False)
++      except (MemoryError,RPCError): pass  # v1 fragmented hardware can still use the original staging layout
++      if self.copy_backing is not None: copy_bufs = [self.copy_backing.offset(i*(2 << 20),2 << 20) for i in range(32)]
++    # The uncombined control must retain the original 32 individual DART registrations.
++    if self.tinygpu and copy_bufs is None:
++      copy_bufs = [dev.iface.alloc(2 << 20,host=True,arena=False) for _ in range(32)]
++    super().__init__(dev, copy_bufs=copy_bufs, supports_copy_from_disk=dev.has_sdma_queue,
++                     supports_transfer=dev.has_sdma_queue and not dev.is_usb())
++    self.staging_setup_ns = time.perf_counter_ns()-start
+ 
+   def _alloc(self, size:int, options:BufferSpec) -> HCQBuffer:
+-    return self.dev.iface.alloc(size, host=options.host, uncached=options.uncached, cpu_access=options.cpu_access or not self.dev.has_sdma_queue)
++    if self.small_limit and size <= self.small_limit and not (options.cpu_access or options.uncached) and options.external_ptr is None:
++      return self.dev.iface.alloc(size,host=True,zero=options.zero)
++    return self.dev.iface.alloc(size,host=options.host,uncached=options.uncached,cpu_access=options.cpu_access or not self.dev.has_sdma_queue)
++
++  def host_access_sync(self, buf):
++    dev = self.dev
++    if dev.error_state is not None: raise dev.error_state
++    # Compare both identity and value: the HCQ timeline counter can wrap and use a new signal.
++    if self.synced_signal is not dev.timeline_signal or self.synced_value != dev.timeline_value-1:
++      dev.synchronize()
++    if len(buf.mapped_devs) > 1:
++      for peer in buf.mapped_devs:
++        if peer is not dev: peer.synchronize()
++
++  def _free(self, buf:HCQBuffer, options:BufferSpec|None=None):
++    if self.tinygpu and hasattr(buf.meta,"arena_shard") and not buf.mappings:
++      # iface.free fences all users before it marks the interval reusable.
++      return self.dev.iface.free(buf)
++    return super()._free(buf,options)
+ 
+   def _do_free(self, opaque, options:BufferSpec): self.dev.iface.free(opaque)
+ 
+   def _do_map(self, buf:HCQBuffer): return self.dev.iface.map(buf._base if buf._base is not None else buf)
+ 
+   def _copyin(self, dest:HCQBuffer, src:memoryview):
++    if self.small_limit and src.nbytes <= self.small_limit and dest.view is not None and dest.owner is self.dev and dest.meta.mapping.aspace is AddrSpace.SYS:
++      self.host_access_sync(dest)
++      dest.view.mv[:src.nbytes] = src if src.format == 'B' and src.ndim == 1 else src.cast('B')
++      # CPU stores precede the next AMD submit's system-memory fence and doorbell.
++      return
+     if not self.dev.is_usb(): return super()._copyin(dest, src)
+     from tinygrad.runtime.support.usb import alloc_cbuffer
+     # Pipelined copyin over the 0xF2 engine. ~256KB chunks stream into two alternating 256KB SRAM bounce windows; the
+@@ -724,6 +853,11 @@ class AMDAllocator(HCQAllocator['AMDDevice']):
+     wait_fence(self._usb_seq)  # copyin is synchronous: everything must be in VRAM before returning
+ 
+   def _copyout(self, dest:memoryview, src:HCQBuffer):
++    if self.small_limit and dest.nbytes <= self.small_limit and src.view is not None and src.owner is self.dev and src.meta.mapping.aspace is AddrSpace.SYS:
++      self.host_access_sync(src)
++      out = dest if dest.format == 'B' and dest.ndim == 1 else dest.cast('B')
++      out[:] = src.view.mv[:dest.nbytes]
++      return
+     if not self.dev.is_usb(): return super()._copyout(dest, src)
+     self.dev.synchronize()
+ 
+@@ -745,6 +879,25 @@ class AMDQueueDesc:
+   doorbell: MMIOInterface
+   put_value: int = 0
+   params: tuple|None = None  # setup_ring params for recovery
++  flush_bar_offset: int|None = None  # Directly addressable NBIO remap, scoped to this queue setup.
++  posted_prefix: bytes|None = None
++
++  def _notify_tinygpu(self, pci, value):
++    off = self.flush_bar_offset
++    if pci.session.ring is not None:
++      pci.write_batch([(5, off, 4, 0), (2, self.doorbell.off, 8, value)])
++      return
++    if self.posted_prefix is None:
++      from tinygrad.runtime.support.tinygpu_transport import REQ
++      pci._bar_span(5, off, 4)
++      pci._bar_span(2, self.doorbell.off, 8)
++      self.posted_prefix = REQ.pack(7, pci.dev_id, 5, off, 4, 0) + bytes(4) + REQ.pack(7, pci.dev_id, 2, self.doorbell.off, 8, 0)
++    payload = self.posted_prefix + value.to_bytes(8, 'little')
++    with pci.session.lock:
++      try: pci.session.sock.sendall(payload)
++      except BaseException:
++        pci.session.abort()
++        raise
+ 
+   def signal_doorbell(self, dev, doorbell_value:int|None=None):
+     try:
+@@ -754,9 +907,17 @@ class AMDQueueDesc:
+       if dev.is_am() and not dev.is_usb():
+         # Ensure all prior writes are visible to the GPU.
+         System.memory_barrier()
++        if self.flush_bar_offset is not None:
++          # Retain the ordered HDP flush before publishing the MMIO doorbell.
++          # The original local socket processes the two encoded records in FIFO order.
++          value = self.put_value if doorbell_value is None else doorbell_value
++          self._notify_tinygpu(dev.iface.pci_dev, value)
++          dev.iface.submit_epoch += 1
++          return
+         dev.iface.dev_impl.gmc.flush_hdp()
+ 
+       self.doorbell[0] = self.put_value if doorbell_value is None else doorbell_value
++      if getattr(dev.iface, 'tinygpu_submit', False): dev.iface.submit_epoch += 1
+     except Exception as e:
+       dev.error_state = e
+       raise
+@@ -919,6 +1080,14 @@ class PCIIface(PCIIfaceBase):
+     super().__init__(dev, dev_id, vendor=0x1002, devices=((0xffff, (0x74a1,0x74b5,0x744c,0x7480,0x7550,0x7551,0x7590,0x75a0,0x75a8)),), vram_bar=0,
+       va_start=AMMemoryManager.va_allocator.base, va_size=AMMemoryManager.va_allocator.size, dev_impl_t=AMDev)
+     self._compute_props()
++    from tinygrad.runtime.support.system import APLRemotePCIDevice
++    self.tinygpu_submit = isinstance(self.pci_dev, APLRemotePCIDevice) and self.ip_versions[am.GC_HWIP] == (12,0,1)
++    self.submit_epoch = 0
++    try: self.dev_impl.ih.enable_host_wptr(self)
++    except BaseException:
++      # A failed address/control readback prevents a clean finish; Stop quarantines potentially live DMA.
++      self.pci_dev.close()
++      raise
+ 
+   def p2p_paddrs(self, paddrs:list[tuple[int,int]]) -> tuple[list[tuple[int,int]], AddrSpace]:
+     return ([(self.dev_impl.paddr2xgmi(p), sz) for p, sz in paddrs], AddrSpace.PEER) if self.dev_impl.is_hive() else super().p2p_paddrs(paddrs)
+@@ -926,6 +1095,51 @@ class PCIIface(PCIIfaceBase):
+   def require_profile_mode(self): return True
+   def is_wgp_active(self, xcc, se, sa, wgp) -> bool: return True # TODO: account for WGP disablement on some asics.
+ 
++  def submit_pm4_batch(self, queues):
++    """Publish a finite list of prebuilt PM4 submissions on this single-producer queue, in order.
++
++    Callers serialize access just as for submit(). All dependencies must already be published or in this batch.
++    No callbacks, allocation, intermediate CPU waits or engine switches take place between the packets.
++    Exceptions during validation or reservation publish nothing. A failed doorbell has ambiguous completion.
++    """
++    from tinygrad.runtime.support.system import APLRemotePCIDevice
++    dev = self.dev
++    if (not isinstance(self.pci_dev, APLRemotePCIDevice) or dev.target != (12, 0, 1) or dev.is_aql or dev.xccs != 1):
++      raise ValueError("PM4 batch requires a single-XCC gfx1201 TinyGPU PM4 queue")
++    if dev.error_state is not None: raise RuntimeError("Device is in error state") from dev.error_state
++    if type(queues) not in (list, tuple): raise TypeError("Provide a finite list or tuple of PM4 queues")
++    hw = dev.compute_queue
++    cap = len(hw.ring)
++    words = array.array('I')
++    for q in queues:
++      if type(q) is not AMDComputeQueue or q.dev is not dev or q.binded_device is not None or q.syms:
++        raise ValueError("PM4 batch requires unbound, concrete commands owned by this device")
++      if len(words) + len(q._q) >= cap: raise ValueError("PM4 batch exceeds ring capacity")
++      words.extend(q._q)
++    if not words: return 0
++    mask, pos = cap - 1, hw.put_value % cap
++    # PM4 rptr is a dword ring offset. Keep one dword empty to avoid full/empty ambiguity.
++    deadline = time.monotonic() + 2
++    while ((hw.put_value - hw.read_ptr[0]) & mask) + len(words) >= cap:
++      if time.monotonic() >= deadline: raise TimeoutError("PM4 batch ring reservation timed out")
++      time.sleep(0.0001)
++    first = min(len(words), cap - pos)
++    hw.ring[pos:pos+first] = words[:first]
++    if first < len(words): hw.ring[:len(words)-first] = words[first:]
++    hw.put_value += len(words)
++    hw.signal_doorbell(dev)
++    return len(words)
++
++  def _tinygpu_flush_offset(self):
++    from tinygrad.runtime.support.system import APLRemotePCIDevice
++    impl = self.dev_impl
++    if (not isinstance(self.pci_dev, APLRemotePCIDevice) or impl.ip_ver[am.GC_HWIP] != (12,0,1)
++        or impl.is_vf or getenv("AM_DEBUG", 0) >= 4 or not getenv("TINYGPU_BATCH_DOORBELL", 1)): return None
++    off = impl.reg("regBIF_BX0_REMAP_HDP_MEM_FLUSH_CNTL").read()
++    if (not off or off & 3 or off >= impl.mmio.nbytes or impl.mmio.residx != 5 or impl.mmio.off
++        or any(lo <= off//4 <= hi for lo,hi in impl.vf_rlc_gated)): return None
++    return off
++
+   def _compute_props(self):
+     self.ip_versions = self.dev_impl.ip_ver
+ 
+@@ -955,17 +1169,22 @@ class PCIIface(PCIIfaceBase):
+         eop_buffer.va_addr, eop_buffer.size, is_aql:=(queue_type==kfd.KFD_IOC_QUEUE_TYPE_COMPUTE_AQL), is_aql)))
+ 
+     return AMDQueueDesc(ring=ring.cpu_view().view(fmt='I'), doorbell=self.dev_impl.doorbell64.view(doorbell_index * 8, 8, fmt='Q'), put_value=0,
+-      read_ptr=gart.cpu_view().view(offset=rptr, size=8, fmt='Q'), write_ptr=gart.cpu_view().view(offset=wptr, size=8, fmt='Q'), params=rcvr_params)
++      read_ptr=gart.cpu_view().view(offset=rptr, size=8, fmt='Q'), write_ptr=gart.cpu_view().view(offset=wptr, size=8, fmt='Q'), params=rcvr_params,
++      flush_bar_offset=self._tinygpu_flush_offset())
+ 
+   def _collect_interrupts(self, reset=False, drain_only=False):
+     devs:list[AMDDevice] = [d for pg in HCQCompiled.peer_groups.values() for d in pg if isinstance(d, AMDDevice) and d.is_am()]
+     for d in devs:
+-      if drain_only: d.iface.dev_impl.ih.drain()
++      if drain_only: d.iface.dev_impl.ih.drain(epoch=(d.timeline_value, getattr(d.iface,'submit_epoch',0)))
+       else: d.iface.dev_impl.ih.interrupt_handler()
+ 
++      if drain_only and d.iface.dev_impl.ih.local_ih and d.iface.dev_impl.is_err_state: raise RuntimeError(f'{d.device}: interrupt fault')
++
+       if reset and d.iface.dev_impl.recover(force=d.error_state is not None):
+         d.compute_queue.put_value = d.compute_queue.read_ptr[0] = d.compute_queue.write_ptr[0] = 0
+         d.iface.dev_impl.gfx.setup_ring(*d.compute_queue.params)
++        d.compute_queue.flush_bar_offset = d.iface._tinygpu_flush_offset()
++        d.compute_queue.posted_prefix = None
+         d.timeline_signal.value = d.timeline_value - 1
+         d.error_state = None
+ 
+@@ -979,7 +1198,17 @@ class PCIIface(PCIIfaceBase):
+     self._collect_interrupts(reset=True)
+     raise RuntimeError("Device hang detected")
+ 
+-  def device_fini(self): self.dev_impl.fini()
++  def device_fini(self):
++    from tinygrad.runtime.support.system import APLRemotePCIDevice
++    if isinstance(self.pci_dev, APLRemotePCIDevice):
++      if self.pci_dev.lock_fd < 0: return
++      # HCQ finalization can continue after a failed wait. Obtain a successful fence here
++      # before retiring DMA, then let fini disable the SDMA rings and dequeue the HQDs.
++      self.dev.synchronize()
++      self.dev_impl.fini()
++      if arena := self.__dict__.get("host_arena"): arena.finish()
++      self.pci_dev.finish_after_gpu_idle()
++    else: self.dev_impl.fini()
+ 
+ class USBIface(PCIIface):
+   def __init__(self, dev, dev_id): # pylint: disable=super-init-not-called
+@@ -1168,8 +1397,15 @@ class AMDDevice(HCQCompiled):
+     self.synchronize()
+ 
+   def synchronize(self, timeout:int|None=None):
++    allocator = getattr(self,"allocator",None)
++    cache_fence = getattr(allocator,"tinygpu",False) and hasattr(self,"timeline_signal")
++    if cache_fence: signal, target = self.timeline_signal, self.timeline_value-1
+     super().synchronize(timeout)
+     if self.is_am() and not self.is_usb() and self.error_state is None: self.iface._collect_interrupts(reset=False, drain_only=True)
++    if cache_fence:
++      # Acquire system-coherent host payloads after observing this specific completed GPU fence.
++      System.memory_barrier()
++      allocator.synced_signal, allocator.synced_value = signal, target
+ 
+   def on_device_hang(self): self.iface.on_device_hang()
+ 
+diff --git a/tinygrad/runtime/support/am/amdev.py b/tinygrad/runtime/support/am/amdev.py
+index 9e7d024..3a0249d 100644
+--- a/tinygrad/runtime/support/am/amdev.py
++++ b/tinygrad/runtime/support/am/amdev.py
+@@ -5,7 +5,7 @@ from tinygrad.runtime.autogen import pci
+ from tinygrad.runtime.autogen.am import am, fw
+ from tinygrad.runtime.support.amd import AMDReg, import_module, import_asic_regs
+ from tinygrad.runtime.support.memory import TLSFAllocator, MemoryManager, AddrSpace
+-from tinygrad.runtime.support.system import PCIDevice
++from tinygrad.runtime.support.system import PCIDevice, APLRemotePCIDevice
+ from tinygrad.runtime.support.am.ip import AM_IP, AM_SOC, AM_GMC, AM_IH, AM_PSP, AM_SMU, AM_GFX, AM_SDMA
+ 
+ AM_DEBUG = getenv("AM_DEBUG", 0)
+@@ -157,6 +157,12 @@ class AMDev:
+ 
+   def __init__(self, pci_dev:PCIDevice, reset_mode=False):
+     self.pci_dev, self.devfmt = pci_dev, pci_dev.pcibus
++    self._tinygpu_optim = isinstance(pci_dev, APLRemotePCIDevice) and getenv("TINYGPU_BOOT_CACHE", 1)
++    self._batch_regs = self._tinygpu_optim and getenv("TINYGPU_REG_BATCH", int(pci_dev.session.ring is not None))
++    self._boot_cache = None
++    if self._tinygpu_optim and not pci_dev.session.flags & 4:
++      from tinygrad.runtime.support.am.tinygpu_boot import BootCache, attachment
++      if (tag:=attachment()) is not None: self._boot_cache = BootCache(tag)
+     self._disable_aspm()
+     self.vram, self.doorbell64, self.mmio = self.pci_dev.map_bar(0), self.pci_dev.map_bar(2, fmt='Q'), self.pci_dev.map_bar(5, fmt='I')
+ 
+@@ -205,7 +211,9 @@ class AMDev:
+     self.is_booting = False
+ 
+     # Re-initialize main blocks
+-    self.init_hw(self.gfx, self.sdma)
++    self._clean_partial_init = self.partial_boot
++    try: self.init_hw(self.gfx, self.sdma)
++    finally: self._clean_partial_init = False
+ 
+     if not self.is_vf: # skip in vf mode, these are pf funcs.
+       if (max_power:=getenv("AM_POWER_LIMIT", 0.0)) > 0:
+@@ -222,7 +230,11 @@ class AMDev:
+     self.smi_dev, self.is_err_state = smi_dev, False
+ 
+     # Memory manager & firmware
+-    self.mm = AMMemoryManager(self, self.vram_size - self.reserved_vram_size, boot_size=(32 << 20), pt_t=AMPageTableEntry, va_shifts=[12, 21, 30, 39],
++    manager = AMMemoryManager
++    if isinstance(self.pci_dev, APLRemotePCIDevice) and not smi_dev and getenv("TINYGPU_VM", 1):
++      from tinygrad.runtime.support.am.tinygpu_vm import TinyGPUMemoryManager
++      manager = TinyGPUMemoryManager
++    self.mm = manager(self, self.vram_size - self.reserved_vram_size, boot_size=(32 << 20), pt_t=AMPageTableEntry, va_shifts=[12, 21, 30, 39],
+       va_bits=48, first_lv=am.AMDGPU_VM_PDB2, va_base=AMMemoryManager.va_allocator.base, reserve_ptable=not self.large_bar,
+       palloc_ranges=[(1 << (i + 12), (2 << 20) if i >= 9 else 0x1000) for i in range(9 * (3 - am.AMDGPU_VM_PDB2), -1, -1)])
+     self.fw = AMFirmware(self)
+@@ -249,9 +261,11 @@ class AMDev:
+     # a VF may only touch the engines inside an access window, take one so the host does not have to FLR the VF later
+     if self.is_vf and not self.vf_access:
+       with contextlib.suppress(TimeoutError): self.vf_access = self._vf_mailbox_request(am.IDH_REQ_GPU_FINI_ACCESS)
++    if hasattr(self.mm, "drain_vram_pool"): self.mm.drain_vram_pool()
+     for ip in [self.sdma, self.gfx]: ip.fini_hw()
+     if not self.is_vf: self.smu.set_clocks(level=0)
+     self.ih.interrupt_handler()
++    self.ih.restore_host_ring()
+     if not self.is_vf: self.reg("regSCRATCH_REG6").write(self.is_err_state) # set finalized state.
+     if self.vf_access: self.release_vf_access()
+ 
+@@ -290,7 +304,17 @@ class AMDev:
+   def paddr2xgmi(self, paddr:int) -> int: return self.gmc.paddr_base + paddr
+   def xgmi2paddr(self, xgmi_paddr:int) -> int: return xgmi_paddr - self.gmc.paddr_base
+ 
+-  def reg(self, reg:str) -> AMRegister: return self.__dict__[reg]
++  def __getattr__(self, name):
++    for specs, bases in self.__dict__.get("_reg_specs", ()):
++      if name in specs:
++        off, seg, fields = specs[name]
++        reg = AMRegister(name=name, offset=off, segment=seg, fields=fields, bases=bases, adev=self)
++        self.__dict__[name] = reg
++        return reg
++    raise AttributeError(name)
++
++  def reg(self, reg:str) -> AMRegister: return getattr(self, reg) if "_reg_specs" in self.__dict__ else self.__dict__[reg]
++
+ 
+   def rreg(self, reg:int, inst=0, direct=False) -> int:
+     if not direct and any(lo <= reg <= hi for lo, hi in self.vf_rlc_gated): return self.rlcg_rw(reg, 0, inst, read=True)
+@@ -320,8 +344,14 @@ class AMDev:
+     return self.reg("regSCRATCH_REG0").read(inst=inst, direct=True)
+ 
+   def wreg_pair(self, reg_base:str, lo_suffix:str, hi_suffix:str, val:int, inst:int=0, direct=False):
+-    self.reg(f"{reg_base}{lo_suffix}").write(lo32(val), inst=inst, direct=direct)
+-    self.reg(f"{reg_base}{hi_suffix}").write(hi32(val), inst=inst, direct=direct)
++    self.write_regs_ordered(((self.reg(f"{reg_base}{lo_suffix}"), lo32(val)), (self.reg(f"{reg_base}{hi_suffix}"), hi32(val))), inst, direct)
++
++  def write_regs_ordered(self, pairs, inst=0, direct=False):
++    if (getattr(self, "_batch_regs", False) and AM_DEBUG < 4 and not self.is_vf and
++        all(0 <= r.addr[inst] < len(self.mmio) for r, _ in pairs)):
++      self.pci_dev.write_batch([(5, r.addr[inst]*4, 4, value) for r, value in pairs])
++      return
++    for reg, value in pairs: reg.write(value, inst=inst, direct=direct)
+ 
+   def indirect_rreg(self, reg:int) -> int:
+     self.reg("regBIF_BX_PF0_RSMU_INDEX").write(reg * 4)
+@@ -355,21 +385,24 @@ class AMDev:
+     self.large_bar = self.vram.nbytes >= self.vram_size
+     tmr_offset, tmr_size = self.vram_size - (64 << 10), (10 << 10)
+ 
+-    disc_tbl = self.vram.view(tmr_offset, tmr_size)[:] if self.large_bar else self._read_vram(tmr_offset, tmr_size)
+-    self.bhdr = am.struct_binary_header.from_buffer(bytearray(disc_tbl))
+-    ihdr = am.struct_ip_discovery_header.from_address(ctypes.addressof(self.bhdr) + self.bhdr.table_list[am.IP_DISCOVERY].offset)
++    def read(size): return self.vram.view(tmr_offset, size)[:] if self.large_bar else self._read_vram(tmr_offset, size)
++    cache = getattr(self, "_boot_cache", None)
++    disc_tbl = cache.discovery(read, [self.Version,self.vram_size], tmr_size) if cache else read(tmr_size)
++    backing = bytearray(disc_tbl)
++    self.bhdr = am.struct_binary_header.from_buffer(backing)
++    ihdr = am.struct_ip_discovery_header.from_buffer(backing, self.bhdr.table_list[am.IP_DISCOVERY].offset)
+     assert self.bhdr.binary_signature == am.BINARY_SIGNATURE and ihdr.signature == am.DISCOVERY_TABLE_SIGNATURE, "discovery signatures mismatch"
+ 
+     self.regs_offset:dict[int, dict[int, tuple]] = collections.defaultdict(dict)
+     self.ip_ver:dict[int, tuple[int, int, int]] = {}
+ 
+     for num_die in range(ihdr.num_dies):
+-      dhdr = am.struct_die_header.from_address(ctypes.addressof(self.bhdr) + ihdr.die_info[num_die].die_offset)
++      dhdr = am.struct_die_header.from_buffer(backing, ihdr.die_info[num_die].die_offset)
+ 
+-      ip_offset = ctypes.addressof(self.bhdr) + ctypes.sizeof(dhdr) + ihdr.die_info[num_die].die_offset
++      ip_offset = ctypes.sizeof(dhdr) + ihdr.die_info[num_die].die_offset
+       for _ in range(dhdr.num_ips):
+-        ip = am.struct_ip_v4.from_address(ip_offset)
+-        ba = ((ctypes.c_uint64 if ihdr.base_addr_64_bit else ctypes.c_uint32) * ip.num_base_address).from_address(ip_offset + 8)
++        ip = am.struct_ip_v4.from_buffer(backing, ip_offset)
++        ba = ((ctypes.c_uint64 if ihdr.base_addr_64_bit else ctypes.c_uint32) * ip.num_base_address).from_buffer(backing, ip_offset + 8)
+         for hw_ip in range(1, am.MAX_HWIP):
+           if hw_ip in am.hw_id_map and am.hw_id_map[hw_ip] == ip.hw_id:
+             self.regs_offset[hw_ip][ip.instance_number] = tuple(list(ba))
+@@ -381,13 +414,13 @@ class AMDev:
+     # layout: u32 signature, u16 version, u16 size, then 32 entries of {hw_id:u16, inst:u8, rsv:u8}
+     self.harvested:dict[int, set[int]] = collections.defaultdict(set)
+     if (harv_off:=self.bhdr.table_list[am.HARVEST_INFO].offset) != 0 and \
+-       (blob:=to_mv(ctypes.addressof(self.bhdr) + harv_off, 8 + 32*4).cast('I'))[0] == am.HARVEST_TABLE_SIGNATURE:
++       (blob:=memoryview(backing)[harv_off:harv_off + 8 + 32*4].cast('I'))[0] == am.HARVEST_TABLE_SIGNATURE:
+       inv_hw_id = {hw_id: hw_ip for hw_ip, hw_id in am.hw_id_map.items()}
+       for ent in blob[2:]:
+         if (ip_:=inv_hw_id.get(ent & 0xffff)) is not None: self.harvested[ip_].add((ent >> 16) & 0xff)
+ 
+-    gc_info = am.struct_gc_info_v1_0.from_address(gc_addr:=ctypes.addressof(self.bhdr) + self.bhdr.table_list[am.GC].offset)
+-    self.gc_info = getattr(am, f"struct_gc_info_v{gc_info.header.version_major}_{gc_info.header.version_minor}").from_address(gc_addr)
++    gc_info = am.struct_gc_info_v1_0.from_buffer(backing, gc_addr:=self.bhdr.table_list[am.GC].offset)
++    self.gc_info = getattr(am, f"struct_gc_info_v{gc_info.header.version_major}_{gc_info.header.version_minor}").from_buffer(backing, gc_addr)
+     self.reserved_vram_size = (384 << 20) if self.ip_ver[am.GC_HWIP][:2] in {(9,4), (9,5)} else (64 << 20)
+ 
+   @functools.cached_property
+@@ -400,13 +433,20 @@ class AMDev:
+       ("nbio" if self.ip_ver[am.GC_HWIP] < (12,0,0) else "nbif", am.NBIO_HWIP)]
+     if self.ip_ver[am.SDMA0_HWIP] in {(4,4,2), (4,4,4)}: mods += [("sdma", am.SDMA0_HWIP)]
+ 
+-    for prefix, hwip in mods:
+-      regs = import_asic_regs(prefix, self.ip_ver[hwip], cls=functools.partial(AMRegister, adev=self, bases=self.regs_offset[hwip]))
+-      self.__dict__.update(regs)
+-      if prefix == "gc" and self.is_vf:
+-        ext = {seg: max(r.offset for r in regs.values() if r.segment == seg) for seg in {r.segment for r in regs.values()}}
+-        self.vf_rlc_gated = sorted((bases[seg], bases[seg] + off) for bases in self.regs_offset[hwip].values() for seg, off in ext.items())
+-    self.__dict__.update(import_asic_regs('mp', (11, 0, 0), cls=functools.partial(AMRegister, adev=self, bases=self.regs_offset[am.MP1_HWIP])))
++    if getattr(self, "_tinygpu_optim", False) and not self.is_vf:
++      # Snapshot definitions only. Every bound register still belongs to this
++      # device and resolves its own instance-specific base. Last update wins.
++      specs = [(import_module(p, self.ip_ver[h], submod="regs"), self.regs_offset[h]) for p,h in mods]
++      specs.append((import_module("mp",(11,0,0),submod="regs"), self.regs_offset[am.MP1_HWIP]))
++      self._reg_specs = specs[::-1]
++    else:
++      for prefix, hwip in mods:
++        regs = import_asic_regs(prefix, self.ip_ver[hwip], cls=functools.partial(AMRegister, adev=self, bases=self.regs_offset[hwip]))
++        self.__dict__.update(regs)
++        if prefix == "gc" and self.is_vf:
++          ext = {seg: max(r.offset for r in regs.values() if r.segment == seg) for seg in {r.segment for r in regs.values()}}
++          self.vf_rlc_gated = sorted((bases[seg], bases[seg] + off) for bases in self.regs_offset[hwip].values() for seg, off in ext.items())
++      self.__dict__.update(import_asic_regs('mp', (11, 0, 0), cls=functools.partial(AMRegister, adev=self, bases=self.regs_offset[am.MP1_HWIP])))
+ 
+     # Live AIDs like the kernel: 4 SDMAs per AID; the AID lives iff its group's alive-mask is 0xf/0x3/0xc.
+     # Dead AIDs must never be touched via the indirect window: writes poison the whole fabric.
+diff --git a/tinygrad/runtime/support/am/ip.py b/tinygrad/runtime/support/am/ip.py
+index 6155542..15d2285 100644
+--- a/tinygrad/runtime/support/am/ip.py
++++ b/tinygrad/runtime/support/am/ip.py
+@@ -1,6 +1,6 @@
+ import ctypes, time, contextlib, functools
+ from typing import Any, Iterable, Literal
+-from tinygrad.helpers import to_mv, data64, lo32, hi32, DEBUG, wait_cond, pad_bytes, getbits
++from tinygrad.helpers import to_mv, data64, lo32, hi32, DEBUG, wait_cond, pad_bytes, getbits, getenv
+ from tinygrad.runtime.autogen.am import am
+ from tinygrad.runtime.support.amd import import_soc
+ from tinygrad.runtime.support.memory import AddrSpace
+@@ -113,17 +113,33 @@ class AM_GMC(AM_IP):
+     for inst in (self.adev.gmc.mm_insts if ip == "MM" else range(self.adev.gfx.xccs)):
+       if use_sema: wait_cond(lambda: self.adev.regMMVM_INVALIDATE_ENG17_SEM.read(inst=inst) & 0x1, value=1, msg="mm flush_tlb timeout")
+ 
+-      self.adev.reg(f"reg{ip}VM_INVALIDATE_ENG17_REQ").write(req, inst=inst)
+-
+-      wait_cond(lambda: self.adev.reg(f"reg{ip}VM_INVALIDATE_ENG17_ACK").read(inst=inst) & (1 << vmid), value=(1 << vmid), msg="flush_tlb timeout")
+-
+-      if use_sema: self.adev.regMMVM_INVALIDATE_ENG17_SEM.write(0x0, inst=inst)
++      try:
++        self.adev.reg(f"reg{ip}VM_INVALIDATE_ENG17_REQ").write(req, inst=inst)
++        self._wait_tlb_ack(ip, vmid, inst)
++      finally:
++        # Keep the error, but return the hardware semaphore we acquired.
++        # gfx12 gmc_v12_0_flush_gpu_tlb releases it on the ACK-timeout path too.
++        if use_sema: self.adev.regMMVM_INVALIDATE_ENG17_SEM.write(0x0, inst=inst)
+       if self.adev.ip_ver[am.GC_HWIP] >= (11,0,0) and ip == "MM":
+         self.adev.regMMVM_L2_BANK_SELECT_RESERVED_CID2.update(reserved_cache_private_invalidation=1, inst=inst)
+ 
+         # Read back the register to ensure the invalidation is complete
+         self.adev.regMMVM_L2_BANK_SELECT_RESERVED_CID2.read(inst=inst)
+ 
++  def _wait_tlb_ack(self, ip, vmid, inst):
++    from tinygrad.helpers import getenv
++    from tinygrad.runtime.support.system import APLRemotePCIDevice
++    ack, mask = self.adev.reg(f"reg{ip}VM_INVALIDATE_ENG17_ACK"), 1 << vmid
++    pci, mmio = self.adev.pci_dev, self.adev.mmio
++    reg = ack.addr[inst]
++    if (isinstance(pci, APLRemotePCIDevice) and pci.session.ring is not None and not self.adev.is_vf
++        and getenv("AM_DEBUG", 0) < 4 and mmio.residx == 5 and mmio.fmt == 'I' and 0 <= reg < len(mmio)
++        and not any(lo <= reg <= hi for lo, hi in self.adev.vf_rlc_gated)):
++      # ACK is repeatable. Keep the caller's wall-clock timeout, checked between groups of up to eight reads.
++      read_ack = lambda: pci.poll_register(5, mmio.off + 4*reg, mask, mask, limit=8, return_last=True) & mask
++    else: read_ack = lambda: ack.read(inst=inst) & mask
++    wait_cond(read_ack, value=mask, msg="flush_tlb timeout")
++
+   def enable_vm_addressing(self, page_table, ip:Literal["MM", "GC"], vmid, inst):
+     self.adev.wreg_pair(f"reg{ip}VM_CONTEXT{vmid}_PAGE_TABLE_START_ADDR", "_LO32", "_HI32", self.vm_base >> 12, inst=inst)
+     self.adev.wreg_pair(f"reg{ip}VM_CONTEXT{vmid}_PAGE_TABLE_END_ADDR", "_LO32", "_HI32", self.vm_end >> 12, inst=inst)
+@@ -224,6 +240,34 @@ class AM_SMU(AM_IP):
+     return {clck: [self._send_msg(self.smu_mod.PPSMC_MSG_GetDpmFreqByIndex, (clck<<16)|i, read_back_arg=True)&0x7fffffff for i in range(cnt)]
+       for clck in clk_list if (cnt:=self._send_msg(self.smu_mod.PPSMC_MSG_GetDpmFreqByIndex, (clck<<16)|0xff, read_back_arg=True)&0x7fffffff)}
+ 
++  def _boot_clock_table(self, clks, level):
++    cache = getattr(self.adev, "_boot_cache", None)
++    if cache is None or level not in (0, -1): return self.read_clocks(clks)
++    if hasattr(self, "_validated_clocks") and level in self._validated_clocks: return self._validated_clocks[level]
++    if not hasattr(self, "_validated_clocks"): self._validated_clocks = {}
++    # These are supported frequencies, never cache current clocks, limits,
++    # mailbox readiness or the result of a Set* command.
++    fw = self._send_msg(self.smu_mod.PPSMC_MSG_GetSmuVersion, 0, read_back_arg=True)
++    key = f"{fw}:" + ",".join(map(str, clks))
++    saved = cache.data.get("smu", {})
++    rows = saved.get(key) if isinstance(saved, dict) and self.adev.partial_boot else None
++    query = lambda clk, idx: self._send_msg(self.smu_mod.PPSMC_MSG_GetDpmFreqByIndex, (clk<<16)|idx, read_back_arg=True)&0x7fffffff
++    if isinstance(rows, list) and len(rows) == len(clks):
++      for clk, vals in zip(clks, rows):
++        if not isinstance(vals, list) or len(vals) > 255 or any(type(v) != int or not 0 <= v <= 65535 for v in vals): break
++        if query(clk, 0xff) != len(vals): break
++        # Confirm the actual requested endpoint before issuing any policy write.
++        if vals and query(clk, len(vals)-1 if level == -1 else 0) != vals[level]: break
++      else:
++        table = {clk:vals for clk,vals in zip(clks,rows) if vals}
++        self._validated_clocks[level] = table
++        return table
++    table = self.read_clocks(clks)
++    self._validated_clocks = {-1:table, 0:table}
++    cache.data["smu"] = {key:[table.get(clk,[]) for clk in clks]}
++    cache.save()
++    return table
++
+   def set_clocks(self, level:int|None):
+     clks = tuple([self.smu_mod.PPCLK_UCLK, self.smu_mod.PPCLK_FCLK, self.smu_mod.PPCLK_SOCCLK])
+     if self.adev.ip_ver[am.MP0_HWIP] not in {(13,0,6), (13,0,12), (13,0,15)}: clks += (self.smu_mod.PPCLK_GFXCLK,)
+@@ -234,7 +278,7 @@ class AM_SMU(AM_IP):
+         if self.adev.ip_ver[am.GC_HWIP] >= (10,0,0): self._send_msg(self.smu_mod.PPSMC_MSG_SetSoftMaxByFreq, clck << 16 | 0xffff)
+       return
+ 
+-    for clck, vals in self.read_clocks(clks).items():
++    for clck, vals in self._boot_clock_table(clks, level).items():
+       with contextlib.suppress(TimeoutError): self._send_msg(self.smu_mod.PPSMC_MSG_SetSoftMinByFreq, clck << 16 | (vals[level]), timeout=20)
+       if self.adev.ip_ver[am.GC_HWIP] >= (10,0,0): self._send_msg(self.smu_mod.PPSMC_MSG_SetSoftMaxByFreq, clck << 16 | (vals[level]))
+ 
+@@ -254,9 +298,11 @@ class AM_SMU(AM_IP):
+     return [[self._aca_read_reg(idx, reg_idx, ue=ue) for reg_idx in range(16)] for idx in range(self._send_msg(count_msg, 0, read_back_arg=True))]
+ 
+   def _smu_cmn_send_msg(self, msg:int, param=0, debug=False):
+-    (self.adev.mmMP1_SMN_C2PMSG_90 if not debug else self.adev.mmMP1_SMN_C2PMSG_54).write(0) # resp reg
+-    (self.adev.mmMP1_SMN_C2PMSG_82 if not debug else self.adev.mmMP1_SMN_C2PMSG_53).write(param)
+-    (self.adev.mmMP1_SMN_C2PMSG_66 if not debug else self.adev.mmMP1_SMN_C2PMSG_75).write(msg)
++    pairs = ((self.adev.mmMP1_SMN_C2PMSG_90 if not debug else self.adev.mmMP1_SMN_C2PMSG_54, 0),
++             (self.adev.mmMP1_SMN_C2PMSG_82 if not debug else self.adev.mmMP1_SMN_C2PMSG_53, param),
++             (self.adev.mmMP1_SMN_C2PMSG_66 if not debug else self.adev.mmMP1_SMN_C2PMSG_75, msg))
++    self.adev.write_regs_ordered(pairs)
++
+ 
+   def _send_msg(self, msg:int, param:int, read_back_arg=False, timeout=10000, debug=False): # default timeout is 10 seconds
+     self._smu_cmn_send_msg(msg, param, debug=debug)
+@@ -400,7 +446,21 @@ class AM_GFX(AM_IP):
+     for xcc in range(self.xccs):
+       if self.adev.ip_ver[am.GC_HWIP] >= (10,0,0): self.adev.regCP_MEC_RS64_CNTL.update(mec_pipe0_reset=0, mec_pipe0_active=1, mec_halt=0, inst=xcc)
+       else: self.adev.regCP_MEC_CNTL.write(0x0, inst=xcc)
+-    time.sleep(0.05)  # Wait for MEC to be ready
++    self.fast_mec_delay_used = False
++    if (getattr(self.adev, "_clean_partial_init", False) and not self.adev.is_vf and self.xccs == 1 and
++        self.adev.ip_ver[am.GC_HWIP] == (12,0,1) and getenv("TINYGPU_MEC_FAST_BOOT", 0)):
++      from tinygrad.runtime.support.system import APLRemotePCIDevice
++      if isinstance(self.adev.pci_dev, APLRemotePCIDevice) and self.adev.pci_dev.read_config(0,4) == 0x75511002:
++        # Drain posted writes and verify the requested bits latched. This is
++        # a control readback; execution is established by a later queue fence.
++        reg = self.adev.regCP_MEC_RS64_CNTL
++        mask = reg.fields_mask("mec_pipe0_reset", "mec_pipe0_active", "mec_halt")
++        if reg.read(inst=0) & mask == reg.encode(mec_pipe0_active=1):
++          # AMD gfx_v12_0_cp_compute_enable uses udelay(50) after WREG32.
++          time.sleep(50 / 1_000_000)
++          self.fast_mec_delay_used = True
++          return
++    time.sleep(0.05)
+ 
+   def _config_mec(self):
+     def _config_helper(eng_name, cntl_reg, eng_reg, pipe_cnt, me=0, xcc=0):
+@@ -436,6 +496,15 @@ class AM_GFX(AM_IP):
+ 
+ class AM_IH(AM_IP):
+   def init_sw(self):
++    from tinygrad.helpers import getenv
++    from tinygrad.runtime.support.system import APLRemotePCIDevice
++    from threading import RLock
++    self.poll_lock = RLock()
++    self.local_ih = (isinstance(self.adev.pci_dev, APLRemotePCIDevice) and not self.adev.is_vf
++                     and self.adev.ip_ver[am.GC_HWIP] == (12,0,1) and self.adev.ip_ver[am.OSSSYS_HWIP][0] == 7)
++    self.host_wptr = self.saved_wb = self.rptr_bytes = None
++    self.checked_epoch, self.next_health_ns = None, 0
++    self.health_ns = min(1000, max(0, getenv("TINYGPU_IH_HEALTH_US", 1000))) * 1000
+     self.ring_size = 256 << 10
+     def _alloc_ring(size): return (self.adev.mm.palloc(size, zero=False, boot=True), self.adev.mm.palloc(0x1000, zero=False, boot=True))
+     self.rings = [(*_alloc_ring(self.ring_size), "", 0), (*_alloc_ring(self.ring_size), "_RING1", 1)]
+@@ -464,7 +533,104 @@ class AM_IH(AM_IP):
+     for _, rwptr_vm, suf, ring_id in self.rings:
+       self.adev.reg(f"regIH_RB_CNTL{suf}").update(rb_enable=1, **({'enable_intr': 1} if ring_id == 0 else {}))
+ 
+-  def drain(self):
++  def enable_host_wptr(self, iface):
++    from tinygrad.helpers import getenv
++    from tinygrad.runtime.support.tinygpu_transport import CAP_DMA
++    if (not self.local_ih or not getenv("TINYGPU_IH_HOST_WPTR", 0) or not iface.pci_dev.session.flags & CAP_DMA): return False
++    # MC_SPACE=4 uses the MMHUB VMID0 mapping. A raw DART IOVA here would be in the wrong address space.
++    a = self.adev
++    cntl = a.regIH_RB_CNTL
++    cv = cntl.read()
++    fields = cntl.decode(cv)
++    if cv == 0xffffffff or not fields['rb_enable'] or fields['mc_space'] != 4 or fields['mc_vmid']: return False
++    lo, hi = a.regIH_RB_WPTR_ADDR_LO, a.regIH_RB_WPTR_ADDR_HI
++    buf = iface.alloc(4, host=True, cpu_access=True, uncached=True)
++    if not (a.gmc.vm_base <= buf.va_addr <= a.gmc.vm_end-3 and buf.va_addr < 1<<48):
++      iface.free(buf)
++      return False
++    self.saved_wb = (iface, buf, lo.read(), hi.read(), fields['wptr_writeback_enable'])
++    self.host_wptr = buf.cpu_view().view(size=4, fmt='I').mv
++    self.host_wptr[0] = 0xffffffff  # stale/uninitialized shadow always selects the authoritative register
++    try:
++      self._stop_writeback()
++      lo.write(lo32(buf.va_addr))
++      hi.write(hi32(buf.va_addr))
++      if (lo.read(), hi.read()) != (lo32(buf.va_addr), hi32(buf.va_addr)): raise RuntimeError("IH WPTR address readback failed")
++      cntl.update(wptr_writeback_enable=1)
++      if not cntl.read_bitfields()['wptr_writeback_enable']: raise RuntimeError("IH writeback enable failed")
++    except BaseException:
++      self.restore_host_ring()
++      raise
++    return True
++
++  def _stop_writeback(self):
++    a = self.adev
++    a.regIH_RB_CNTL.update(wptr_writeback_enable=0)
++    ctl = a.regIH_RB_CNTL.read()
++    if ctl == 0xffffffff or a.regIH_RB_CNTL.decode(ctl)['wptr_writeback_enable']: raise RuntimeError("IH writeback still enabled")
++    def no_pending():
++      raw = a.regIH_STATUS.read()
++      if raw == 0xffffffff: raise RuntimeError("IH status unavailable")
++      fields = a.regIH_STATUS.decode(raw)
++      return fields['mc_wr_idle'] and not fields['mc_wr_clean_pending']
++    wait_cond(no_pending, value=1, timeout_ms=100, msg="IH writeback quiesce")
++
++  def restore_host_ring(self):
++    if self.saved_wb is None: return
++    iface, buf, old_lo, old_hi, old_enable = self.saved_wb
++    self._stop_writeback()
++    a = self.adev
++    a.regIH_RB_WPTR_ADDR_LO.write(old_lo)
++    a.regIH_RB_WPTR_ADDR_HI.write(old_hi)
++    if (a.regIH_RB_WPTR_ADDR_LO.read(), a.regIH_RB_WPTR_ADDR_HI.read()) != (old_lo, old_hi):
++      raise RuntimeError("IH writeback restore failed; retain the DMA mapping")
++    a.regIH_RB_CNTL.update(wptr_writeback_enable=old_enable)
++    if a.regIH_RB_CNTL.read_bitfields()['wptr_writeback_enable'] != old_enable: raise RuntimeError("IH writeback control restore failed")
++    self.host_wptr = None
++    iface.free(buf)
++    self.saved_wb = None
++
++  def _poll_local(self, epoch=None, force=False):
++    # A cached timeline epoch permits a bounded health-check interval only for an already-drained timeline.
++    # Without host writeback a *new* epoch always samples hardware. Hang, sleep, recover and fini force a full pass.
++    now = time.monotonic_ns()
++    health = force or now >= self.next_health_ns
++    if not health and self.rptr_bytes is not None:
++      if self.host_wptr is not None:
++        raw = self.host_wptr[0]
++        if raw != 0xffffffff and not raw & 1 and (raw & (self.ring_size-1)) == self.rptr_bytes: return
++      elif epoch is not None and epoch == self.checked_epoch: return
++    a, mask = self.adev, self.ring_size-1
++    # Confirm every nonempty/overflow shadow in hardware; an older DMA writeback may trail a forced poll.
++    raw = a.regIH_RB_WPTR.read()
++    if raw == 0xffffffff: raise RuntimeError("IH WPTR unavailable")
++    end = raw & mask & ~3
++    start = a.regIH_RB_RPTR.read() if self.rptr_bytes is None else self.rptr_bytes
++    if end % 32 or start % 32 or not 0 <= start < self.ring_size: raise RuntimeError("Malformed IH pointer")
++    overflow = raw & 1
++    if overflow:
++      start = (end + 32) & mask
++      a.is_err_state = True  # Lost IVs may have included faults.
++      print(f"am {a.devfmt}: IH overflow, examining surviving interrupt records")
++      a.regIH_RB_CNTL.update(wptr_overflow_clear=1)
++      a.regIH_RB_CNTL.update(wptr_overflow_clear=0)
++    remain = (end - start) & mask
++    while remain:
++      n = min(remain, self.ring_size-start)
++      data = self.ring_view[start//4:(start+n)//4]
++      for off in range(0, len(data), 8): self._handle_iv(data[off:off+8], (start+off*4+32)&mask, end)
++      start = (start+n)&mask
++      remain -= n
++    if self.rptr_bytes != end or overflow: a.regIH_RB_RPTR.write(end)
++    self.rptr_bytes = end
++    self.checked_epoch = epoch
++    if health:
++      self._check_ras()
++      self.next_health_ns = now + self.health_ns
++
++  def drain(self, epoch=None):
++    if self.local_ih:
++      with self.poll_lock: return self._poll_local(epoch=epoch)
+     _, _, suf, _ = self.rings[0]
+     wptr = self.adev.reg(f"regIH_RB_WPTR{suf}").read_bitfields()
+     self.adev.regIH_RB_RPTR.write(wptr['offset'] % (self.ring_size // 4))
+@@ -475,6 +641,8 @@ class AM_IH(AM_IP):
+       self.adev.reg(f"regIH_RB_CNTL{suf}").update(wptr_overflow_clear=0)
+ 
+   def interrupt_handler(self):
++    if self.local_ih:
++      with self.poll_lock: return self._poll_local(force=True)
+     _, _, suf, _ = self.rings[0]
+     wptr = self.adev.reg(f"regIH_RB_WPTR{suf}").read_bitfields()
+     rptr = self.adev.regIH_RB_RPTR.read()
+@@ -483,32 +651,38 @@ class AM_IH(AM_IP):
+       entry = [self.ring_view[(rptr + i) % (self.ring_size // 4)] for i in range(8)]
+       rptr = (rptr + 8) % (self.ring_size // 4)
+ 
+-      client, src, ring_id, vmid, vmid_type, pasid, node = \
+-        [getattr(am, f'SOC15_{n}_FROM_IH_ENTRY')(entry) for n in ['CLIENT_ID', 'SOURCE_ID', 'RING_ID', 'VMID', 'VMID_TYPE', 'PASID', 'NODEID']]
+-      ctx = [getattr(am, f'SOC15_CONTEXT_ID{i}_FROM_IH_ENTRY')(entry) for i in range(4)]
+-
+-      src_name = self.adev.soc.ih_srcs_names.get(client, {}).get(src, '')
+-      if src_name in {"SDMA_TRAP", "CP_EOP_INTR"}: continue
+-
+-      print(f"am {self.adev.devfmt}: IH ({rptr:#x}/{wptr['offset']:#x}) client={self.adev.soc.ih_clients.get(client)} src={src_name}({src}) "
+-            f"ring={ring_id} vmid={vmid}({vmid_type}) pasid={pasid} node={node} ctx=[{ctx[0]:#x}, {ctx[1]:#x}, {ctx[2]:#x}, {ctx[3]:#x}]")
+-
+-      if src_name == "SQ_INTERRUPT_ID":
+-        enc_type = getbits(ctx[1], 6, 7) if (is_soc21:=self.adev.ip_ver[am.GC_HWIP][0] >= 11) else getbits(ctx[0], 26, 27)
+-        err_type = getbits(ctx[0], 21, 24) if is_soc21 else getbits((ctx[0] & 0xfff) | ((ctx[0]>>16) & 0xf000) | ((ctx[1]<<16) & 0xff0000), 20, 23)
+-        err_info = f" ({['EDC_FUE', 'ILLEGAL_INST', 'MEMVIOL', 'EDC_FED'][err_type]})" if enc_type == 2 else ""
+-        print(f"am {self.adev.devfmt}: sq_intr: {['auto', 'wave', 'error'][enc_type]}{err_info}")
+-        self.adev.is_err_state |= enc_type == 2
+-      elif src_name == "UTCL2_FAULT" or (self.adev.ip_ver[am.GC_HWIP][0] == 9 and client == am.SOC15_IH_CLIENTID_UTCL2):
+-        bf = self.adev.reg(self.adev.gmc.pf_status_reg('GC')).read_bitfields()
+-        va = (self.adev.reg('regGCVM_L2_PROTECTION_FAULT_ADDR_HI32').read()<<32) | self.adev.reg('regGCVM_L2_PROTECTION_FAULT_ADDR_LO32').read()
+-        print(f"am {self.adev.devfmt}: GCVM_L2_PROTECTION_FAULT_STATUS: {bf} {va<<12:#x}")
+-        self.adev.reg('regGCVM_L2_PROTECTION_FAULT_CNTL').update(clear_protection_fault_status_addr=1)
+-        self.adev.is_err_state = True
+-      else: self.adev.is_err_state = True
+-
++      self._handle_iv(entry, rptr, wptr['offset'])
+     self.drain()
++    self._check_ras()
++
++  def _handle_iv(self, entry, rptr, wptr):
++    client, src, ring_id, vmid, vmid_type, pasid, node = \
++      [getattr(am, f'SOC15_{n}_FROM_IH_ENTRY')(entry) for n in ['CLIENT_ID', 'SOURCE_ID', 'RING_ID', 'VMID', 'VMID_TYPE', 'PASID', 'NODEID']]
++    ctx = [getattr(am, f'SOC15_CONTEXT_ID{i}_FROM_IH_ENTRY')(entry) for i in range(4)]
++
++    src_name = self.adev.soc.ih_srcs_names.get(client, {}).get(src, '')
++    if src_name in {"SDMA_TRAP", "CP_EOP_INTR"}: return
++
++    print(f"am {self.adev.devfmt}: IH ({rptr:#x}/{wptr:#x}) client={self.adev.soc.ih_clients.get(client)} src={src_name}({src}) "
++          f"ring={ring_id} vmid={vmid}({vmid_type}) pasid={pasid} node={node} ctx=[{ctx[0]:#x}, {ctx[1]:#x}, {ctx[2]:#x}, {ctx[3]:#x}]")
++
++    if src_name == "SQ_INTERRUPT_ID":
++      enc_type = getbits(ctx[1], 6, 7) if (is_soc21:=self.adev.ip_ver[am.GC_HWIP][0] >= 11) else getbits(ctx[0], 26, 27)
++      err_type = getbits(ctx[0], 21, 24) if is_soc21 else getbits((ctx[0] & 0xfff) | ((ctx[0]>>16) & 0xf000) | ((ctx[1]<<16) & 0xff0000), 20, 23)
++      errors = {0:'EDC_FUE', 1:'ILLEGAL_INST', 2:'MEMVIOL', 3:'EDC_FED'}
++      err_info = f" ({errors.get(err_type, err_type)})" if enc_type == 2 else ""
++      print(f"am {self.adev.devfmt}: sq_intr: {('auto', 'wave', 'error', 'reserved')[enc_type]}{err_info}")
++      self.adev.is_err_state |= enc_type >= 2
++    elif src_name == "UTCL2_FAULT" or (self.adev.ip_ver[am.GC_HWIP][0] == 9 and client == am.SOC15_IH_CLIENTID_UTCL2):
++      bf = self.adev.reg(self.adev.gmc.pf_status_reg('GC')).read_bitfields()
++      va = (self.adev.reg('regGCVM_L2_PROTECTION_FAULT_ADDR_HI32').read()<<32) | self.adev.reg('regGCVM_L2_PROTECTION_FAULT_ADDR_LO32').read()
++      print(f"am {self.adev.devfmt}: GCVM_L2_PROTECTION_FAULT_STATUS: {bf} {va<<12:#x}")
++      self.adev.reg('regGCVM_L2_PROTECTION_FAULT_CNTL').update(clear_protection_fault_status_addr=1)
++      self.adev.is_err_state = True
++    else: self.adev.is_err_state = True
++
+ 
++  def _check_ras(self):
+     if self.adev.is_vf: return # fatal RAS events are handled by the host PF
+     bif_intr = self.adev.regBIF_BX0_BIF_DOORBELL_INT_CNTL.read_bitfields()
+     athub_err, cntlr_err = bif_intr['ras_athub_err_event_interrupt_status'], bif_intr['ras_cntlr_interrupt_status']
+diff --git a/tinygrad/runtime/support/am/tinygpu_boot.py b/tinygrad/runtime/support/am/tinygpu_boot.py
+new file mode 100644
+index 0000000..bd4695b
+--- /dev/null
++++ b/tinygrad/runtime/support/am/tinygpu_boot.py
+@@ -0,0 +1,67 @@
++"""Bounded, attachment-scoped cache of read-only firmware data."""
++import base64, contextlib, ctypes, hashlib, json, os, struct, tempfile
++from pathlib import Path
++
++def attachment():
++  # A registry entry ID is unique across tasks within one boot. Multiple matching
++  # services cannot establish which endpoint owns the already-opened connection.
++  io = ctypes.CDLL('/System/Library/Frameworks/IOKit.framework/IOKit')
++  name = io.IOServiceNameMatching
++  name.argtypes, name.restype = [ctypes.c_char_p], ctypes.c_void_p
++  io.IOServiceGetMatchingServices.argtypes = [ctypes.c_uint, ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint)]
++  iterator, rid = ctypes.c_uint(), ctypes.c_uint64()
++  if io.IOServiceGetMatchingServices(0, name(b'tinygpu'), ctypes.byref(iterator)): return None
++  first, second = io.IOIteratorNext(iterator), io.IOIteratorNext(iterator)
++  try:
++    if not first or second or io.IORegistryEntryGetRegistryEntryID(first, ctypes.byref(rid)): return None
++  finally:
++    if first: io.IOObjectRelease(first)
++    if second: io.IOObjectRelease(second)
++    io.IOObjectRelease(iterator)
++  raw = ctypes.create_string_buffer(128)
++  n = ctypes.c_size_t(len(raw))
++  if ctypes.CDLL(None).sysctlbyname(b'kern.bootsessionuuid', raw, ctypes.byref(n), None, 0): return None
++  return [raw.value.decode('ascii'), rid.value]
++
++class BootCache:
++  def __init__(self, tag, path=None):
++    self.tag = tag
++    self.path = path or Path(__file__).resolve().parents[5] / 'build/hardware-cache/boot.json'
++    self.data = {}
++    with contextlib.suppress(OSError, ValueError, AttributeError):
++      with self.path.open('rb') as f: candidate = json.loads(f.read(65537))
++      if candidate.get('tag') == tag: self.data = candidate
++    self.data['tag'] = tag
++
++  def save(self):
++    try:
++      self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
++      with tempfile.NamedTemporaryFile(mode='w', dir=self.path.parent, delete=False) as f:
++        try:
++          json.dump(self.data, f)
++          f.flush()
++          os.replace(f.name, self.path)
++        finally:
++          with contextlib.suppress(FileNotFoundError): os.unlink(f.name)
++    except OSError: pass # Cache persistence is optional.
++
++  @staticmethod
++  def valid_blob(blob):
++    if len(blob) != 10240: return False
++    checksum, size = struct.unpack_from('<HH', blob, 8)
++    return 60 <= size <= len(blob) and sum(blob[10:size]) & 0xffff == checksum
++
++  def discovery(self, read, signature, size):
++    saved = self.data.get('discovery','')
++    if isinstance(saved,str) and saved and len(saved) <= 14000:
++      with contextlib.suppress(ValueError):
++        blob = base64.b64decode(saved, validate=True)
++        if (self.valid_blob(blob) and blob[:60] == read(60) and self.data.get('signature') == signature and
++            self.data.get('digest') == hashlib.sha256(blob).hexdigest()): return blob
++    blob = bytes(read(size))
++    if len(blob) != size: raise IOError("Incomplete IP Discovery table")
++    self.data = {'tag':self.tag}
++    if self.valid_blob(blob):
++      self.data.update(signature=signature, digest=hashlib.sha256(blob).hexdigest(), discovery=base64.b64encode(blob).decode())
++      self.save()
++    return blob
+diff --git a/tinygrad/runtime/support/am/tinygpu_vm.py b/tinygrad/runtime/support/am/tinygpu_vm.py
+new file mode 100644
+index 0000000..c4ec37f
+--- /dev/null
++++ b/tinygrad/runtime/support/am/tinygpu_vm.py
+@@ -0,0 +1,246 @@
++"""Session-owned gfx page tables and mapped 4 KiB VRAM slots for the Apple PCI bridge."""
++from __future__ import annotations
++import collections, contextlib, dataclasses, threading
++from tinygrad.helpers import getenv, round_up
++from tinygrad.runtime.support.am.amdev import AMMemoryManager, AMPageTableEntry
++from tinygrad.runtime.support.memory import PageTableTraverseContext
++
++PAGE = 4096
++
++class VMFenceTimeout(TimeoutError): pass
++
++def alloc_visible(allocator, size, align, limit):
++  # Small BAR: GPU VRAM is larger than the CPU aperture. A forced CPU view or
++  # zero-fill must fit in a free extent fully inside BAR0. Preserve TLSF's
++  # linked-list and bucket bookkeeping while choosing a bounded extent.
++  for start, (length, _, _, free) in allocator.blocks.items():
++    addr = round_up(allocator.base + start, align)
++    if not free or addr + size > min(allocator.base + start + length, limit): continue
++    prefix = addr - allocator.base - start
++    if prefix:
++      allocator._split_block(start,length,prefix)
++      start, length = start + prefix, length - prefix
++    if length > size: allocator._split_block(start,length,size)
++    allocator._remove_block(start,size)
++    return addr
++  raise MemoryError(f"No {size:#x}-byte aligned VRAM extent fits the {limit:#x}-byte BAR0 aperture")
++
++class ShadowTable(AMPageTableEntry):
++  def __init__(self, manager, paddr, lv, known_zero, owned):
++    if paddr < 0 or paddr+PAGE > manager.aperture: raise ValueError("Page table lies outside BAR0")
++    super().__init__(manager.dev, paddr, lv)
++    self.manager, self.bar, self.owned = manager, self.entries, owned
++    # Import an inherited table exactly once. Only successful zero-fills from
++    # this allocator permit constructing a zero mirror without a PCIe read.
++    self.entries = [0] * (PAGE//8) if known_zero else list(self.bar[:])
++    if len(self.entries) != PAGE//8: raise IOError("Truncated VRAM page-table import")
++
++  def supports_huge_page(self, paddr):
++    return super().supports_huge_page(paddr) and not (paddr & (self.manager.pte_covers[self.lv]-1))
++
++  def set_entry(self, entry_id, paddr, **flags):
++    if self.manager._journal is None:
++      with self.manager._edit(): return self.set_entry(entry_id, paddr, **flags)
++    old = self.entries[entry_id]
++    super().set_entry(entry_id, paddr, **flags)
++    self.manager._journal.setdefault(self, {}).setdefault(entry_id, old)
++
++class UnmapWalker(PageTableTraverseContext):
++  def _try_free_pt(self):
++    return self.pt_stack[-1][0].owned and super()._try_free_pt()
++
++class TinyGPUMemoryManager(AMMemoryManager):
++  unmap_flushes_tlb = True
++
++  def __init__(self, dev, *args, pt_t=AMPageTableEntry, **kwargs):
++    self.aperture = dev.vram.nbytes
++    self._lock, self._tables, self._owned = threading.RLock(), {}, {}
++    self._journal, self._poisoned, self._creating_root = None, False, True
++    self._pool, self._live, self._slots, self._held = collections.defaultdict(list), {}, set(), 0
++    self._pool_limit = max(0, getenv("TINYGPU_VRAM_POOL_PAGES", 256))
++    self._capture = None
++    super().__init__(dev, *args, pt_t=self._table, **kwargs)
++    self._creating_root = False
++
++  def _usable(self):
++    if self._poisoned: raise RuntimeError("Page-table rollback failed; the current GPU VM cannot be reused")
++
++  def _table(self, dev, paddr, lv):
++    if paddr not in self._tables:
++      owner = self._owned.get(paddr)
++      self._tables[paddr] = ShadowTable(self, paddr, lv, known_zero=owner is not None and owner[1], owned=owner is not None)
++    table = self._tables[paddr]
++    if table.lv != lv: raise RuntimeError("Page-table address reused at a different level")
++    return table
++
++  def palloc(self, size, align=PAGE, zero=True, boot=False, ptable=False):
++    with self._lock:
++      self._usable()
++      return self._palloc(size, align, zero, boot, ptable)
++
++  def _palloc(self, size, align, zero, boot, ptable):
++    # Track ownership before publication, including errors during a zero-fill.
++    allocator = self.boot_allocator if boot else (self.ptable_allocator if self.reserve_ptable and ptable else self.pa_allocator)
++    if (zero or ptable) and allocator.base+allocator.size > self.aperture:
++      if self.dev.is_booting != boot: raise RuntimeError("Invalid boot allocator use")
++      n = round_up(size,PAGE)
++      if self._capture is not None and n >= 2<<20 and not n % (2<<20) and align < 2<<20:
++        try: paddr = alloc_visible(allocator,n,2<<20,self.aperture)
++        except MemoryError: paddr = alloc_visible(allocator,n,align,self.aperture)
++      else: paddr = alloc_visible(allocator,n,align,self.aperture)
++    else: paddr = super().palloc(size, align, zero=False, boot=boot, ptable=ptable)
++    try:
++      if zero: self.dev.vram[paddr:paddr+size] = bytes(size)
++    except BaseException:
++      allocator.free(paddr)
++      raise
++    if ptable or self._creating_root:
++      self._owned[paddr] = (allocator, zero)
++      if self._journal is not None: self._new_pages.append(paddr)
++    elif self._capture is not None: self._capture[1].add(paddr)
++    return paddr
++
++  def pfree(self, paddr, ptable=False):
++    with self._lock:
++      self._usable()
++      self._pfree(paddr, ptable)
++
++  def _pfree(self, paddr, ptable):
++    if ptable:
++      if paddr not in self._owned or self._journal is None: raise RuntimeError("Cannot recycle an unowned page table")
++      self._retired.add(paddr)
++    else:
++      super().pfree(paddr)
++      if self._capture is not None: self._capture[1].discard(paddr)
++
++  def _drop_table(self, paddr):
++    self._tables.pop(paddr, None)
++    self._owned.pop(paddr)[0].free(paddr)
++
++  def _publish(self):
++    # Break removed parent links before touching their children. Publish valid
++    # links only after their descendants. The same rules restore old contents.
++    tables = sorted(self._journal, key=lambda table:table.lv)
++    for valid in (False, True):
++      for table in (reversed(tables) if valid else tables):
++        positions = sorted(i for i in self._journal[table] if table.valid(i) == valid)
++        i = 0
++        while i < len(positions):
++          start = positions[i]
++          i += 1
++          while i < len(positions) and positions[i] == positions[i-1]+1: i += 1
++          stop = positions[i-1]+1
++          table.bar[start:stop] = table.entries[start:stop]
++    if self._journal:
++      try: super().on_range_mapped()
++      except TimeoutError as exc:
++        raise VMFenceTimeout("GPU VM invalidation did not acknowledge; pinning the current mappings") from exc
++
++  @contextlib.contextmanager
++  def _edit(self):
++    with self._lock:
++      self._usable()
++      if self._journal is not None:
++        yield
++        return
++      self._journal, self._new_pages, self._retired = {}, [], set()
++      publishing = False
++      try:
++        yield
++        publishing = True
++        self._publish()
++      except VMFenceTimeout:
++        # The engine may still be processing its request. Replaying or reusing
++        # pages after an ambiguous acknowledgement would break VM ordering.
++        self._poisoned = self.dev.is_err_state = True
++        raise
++      except BaseException:
++        for table, edits in self._journal.items():
++          for index, old in edits.items(): table.entries[index] = old
++        if publishing:
++          try: self._publish()
++          except BaseException:
++            self._poisoned = True
++            raise RuntimeError("Could not restore GPU page tables; keeping potentially referenced pages pinned")
++        for page in self._new_pages: self._drop_table(page)
++        raise
++      else:
++        for page in self._retired: self._drop_table(page)
++      finally:
++        self._journal = None
++
++  def map_range(self, *args, **kwargs):
++    with self._edit(): return super().map_range(*args, **kwargs)
++  def unmap_range(self, vaddr, size):
++    with self._edit():
++      walker = UnmapWalker(self.dev, self.root_page_table, vaddr, free_pts=True)
++      for _, table, first, count, _ in walker.next(size):
++        for index in range(first, first+count):
++          if not table.valid(index): raise ValueError(f"Cannot unmap missing PTE at {index}")
++          table.set_entry(index, paddr=0, valid=False)
++  def page_tables(self, *args, **kwargs):
++    with self._edit(): return super().page_tables(*args, **kwargs)
++  def on_range_mapped(self):
++    if self._journal is None: super().on_range_mapped()
++
++  def alloc_vaddr(self, size, align=PAGE):
++    with self._lock:
++      self._usable()
++      va = super().alloc_vaddr(size, align)
++      if self._capture is not None: self._capture[0].append(va)
++      return va
++
++  def valloc(self, size, align=PAGE, uncached=False, contiguous=False, zero=False):
++    with self._lock:
++      self._usable()
++      eligible = self._pool_limit and 0 < size <= PAGE and align <= PAGE and not self.dev.is_booting and getenv("GMMU", 1)
++      key = (uncached, contiguous, zero)
++      if eligible and self._pool[key]:
++        vm = dataclasses.replace(self._pool[key][-1])
++        if zero or contiguous:
++          paddr = vm.paddrs[0][0]
++          self.dev.vram[paddr:paddr+PAGE] = bytes(PAGE)
++        self._pool[key].pop()
++        self._held -= 1
++      else:
++        self._capture = ([], set())
++        try: vm = super().valloc(size, align, uncached, contiguous, zero)
++        except BaseException:
++          if not self._poisoned:
++            for paddr in self._capture[1]: self.pa_allocator.free(paddr)
++            for va in self._capture[0]: self.va_allocator.free(va)
++          raise
++        finally: self._capture = None
++      if eligible:
++        self._live[id(vm)] = key
++        self._slots.add(vm.va_addr)
++      return vm
++
++  def vfree(self, vm):
++    with self._lock:
++      self._usable()
++      key = self._live.pop(id(vm), None)
++      if key is None and vm.va_addr in self._slots: raise ValueError("Stale or already released VRAM mapping")
++      if key is not None and self._held < self._pool_limit:
++        self._pool[key].append(vm)
++        self._held += 1
++        return
++      try: super().vfree(vm)
++      except BaseException:
++        if key is not None: self._live[id(vm)] = key
++        raise
++      self._slots.discard(vm.va_addr)
++
++  def drain_vram_pool(self):
++    with self._lock:
++      if not self._held: return
++      with self._edit():
++        for leases in self._pool.values():
++          for vm in leases: self.unmap_range(vm.va_addr, vm.size)
++      for leases in self._pool.values():
++        for vm in leases:
++          self._slots.remove(vm.va_addr)
++          self.va_allocator.free(vm.va_addr)
++          self.pfree(vm.paddrs[0][0])
++      self._pool.clear()
++      self._held = 0
+diff --git a/tinygrad/runtime/support/system.py b/tinygrad/runtime/support/system.py
+index b6bd184..48d197e 100644
+--- a/tinygrad/runtime/support/system.py
++++ b/tinygrad/runtime/support/system.py
+@@ -261,10 +261,28 @@ class PCIIfaceBase:
+     self.pci_dev = System.pci_probe_device(dn:=dev.__class__.__name__[:-6], dev_id, vendor, devices, base_class=base_class)
+     if self.is_local(): System.reserve_va(va_start, va_size)
+     with contextlib.suppress(Exception): self.pci_dev.resize_bar(vram_bar)
+-    self.dev_impl = dev_impl_t(self.pci_dev)
++    try: self.dev_impl = dev_impl_t(self.pci_dev)
++    except BaseException:
++      # No successful hardware-finalization handshake on partial boot. The v2 driver quarantines outstanding mappings on EOF.
++      if isinstance(self.pci_dev, APLRemotePCIDevice): self.pci_dev.close()
++      raise
+     self.dev, self.vram_bar, self.count = dev, vram_bar, len(hcq_filter_visible_devices(System.list_devices(vendor, devices, base_class), dn))
+ 
+-  def alloc(self, size:int, host=False, uncached=False, cpu_access=False, contiguous=False, force_devmem=False, zero=False, **kwargs) -> HCQBuffer:
++  @functools.cached_property
++  def host_arena(self):
++    from tinygrad.runtime.support.tinygpu_arena import HostArena
++    mib = getenv("TINYGPU_ARENA_MIB", 128)
++    if not isinstance(self.pci_dev, APLRemotePCIDevice) or not mib: return None
++    if not 1 <= mib <= 1024: raise ValueError("TINYGPU_ARENA_MIB must be in 0..1024")
++    try: self.pci_dev.session.require_hardware_rw_dma()
++    except RuntimeError: return None
++    shards = getenv("TINYGPU_ARENA_SHARDS",4)
++    if shards <= 0: raise ValueError("TINYGPU_ARENA_SHARDS must be positive")
++    return HostArena(self,mib<<20,max_shards=shards)
++
++  def alloc(self, size:int, host=False, uncached=False, cpu_access=False, contiguous=False, force_devmem=False, zero=False, arena=True, **kwargs) -> HCQBuffer:
++    if host and arena and not contiguous and self.host_arena is not None:
++      if (lease := self.host_arena.allocate(size,zero=zero)) is not None: return lease
+     should_use_sysmem = host or ((cpu_access if self.is_bar_small() else (uncached and cpu_access)) and not force_devmem)
+ 
+     # Align size to huge pages for large allocations, otherwise the unaligned tail falls back to 4KB pages, increasing TLB pressure.
+@@ -272,15 +290,41 @@ class PCIIfaceBase:
+ 
+     if should_use_sysmem:
+       vaddr = self.dev_impl.mm.alloc_vaddr(size:=round_up(size, mmap.PAGESIZE), align=mmap.PAGESIZE)
+-      memview, paddrs = self.pci_dev.alloc_sysmem(size, vaddr=vaddr, contiguous=contiguous)
+-      mapping = self.dev_impl.mm.map_range(vaddr, size, [(paddr, 0x1000) for paddr in paddrs], aspace=AddrSpace.SYS, snooped=True, uncached=True)
+-      return HCQBuffer(vaddr, size, meta=PCIAllocationMeta(mapping, has_cpu_mapping=True, hMemory=paddrs[0]), view=memview, owner=self.dev)
+-
++      try:
++        if isinstance(self.pci_dev, APLRemotePCIDevice): memview, runs = self.pci_dev.alloc_sysmem_runs(size, contiguous=contiguous)
++        else:
++          memview, paddrs = self.pci_dev.alloc_sysmem(size, vaddr=vaddr, contiguous=contiguous)
++          runs = [(paddr, 0x1000) for paddr in paddrs]
++      except BaseException:
++        self.dev_impl.mm.va_allocator.free(vaddr)
++        raise
++      # Preserve the driver's contiguous runs for large GPU PTEs and fragmentation hints.
++      # If page-table construction fails midway, keep the mapping pinned through session teardown.
++      mapping = self.dev_impl.mm.map_range(vaddr, size, runs, aspace=AddrSpace.SYS, snooped=True, uncached=True)
++      return HCQBuffer(vaddr, size, meta=PCIAllocationMeta(mapping, has_cpu_mapping=True, hMemory=runs[0][0]), view=memview, owner=self.dev)
++
++    if cpu_access and isinstance(self.pci_dev, APLRemotePCIDevice) and size > self.pci_dev.bar_info(self.vram_bar)[1]:
++      raise MemoryError("CPU-accessible VRAM exceeds the PCI BAR aperture")
+     mapping = self.dev_impl.mm.valloc(size:=round_up(size, 0x1000), uncached=uncached, contiguous=cpu_access, zero=zero)
+-    barview = self.pci_dev.map_bar(bar=self.vram_bar, off=mapping.paddrs[0][0], size=mapping.size) if cpu_access else None
++    try: barview = self.pci_dev.map_bar(bar=self.vram_bar, off=mapping.paddrs[0][0], size=mapping.size) if cpu_access else None
++    except BaseException:
++      self.dev_impl.mm.vfree(mapping)
++      raise
+     return HCQBuffer(mapping.va_addr, size, view=barview, meta=PCIAllocationMeta(mapping, cpu_access, hMemory=mapping.paddrs[0][0]), owner=self.dev)
+ 
+   def free(self, b:HCQBuffer):
++    if b.owner == self.dev and hasattr(b.meta,"arena_shard"):
++      if hasattr(self.dev,"allocator"): self.dev.allocator.host_access_sync(b)
++      self.host_arena.release(b)
++      return
++    if b.owner == self.dev and isinstance(self.pci_dev, APLRemotePCIDevice) and b.meta.mapping.aspace is AddrSpace.SYS:
++      # Caller fences all users. Invalidate the GPU mapping before the server unpins host memory.
++      mm = self.dev_impl.mm
++      mm.unmap_range(b.va_addr, b.size)
++      if not getattr(mm,"unmap_flushes_tlb",False): mm.on_range_mapped()
++      self.pci_dev.release_sysmem(b.cpu_view())
++      mm.va_allocator.free(b.va_addr)
++      return
+     if b.owner != self.dev: self.dev.iface.dev_impl.mm.unmap_range(b.va_addr, round_up(b.size, 0x1000))
+     if b.owner == self.dev and b.meta.mapping.aspace is AddrSpace.PHYS: self.dev_impl.mm.vfree(b.meta.mapping)
+     if b.owner == self.dev and self.is_local() and b.meta.has_cpu_mapping: FileIOInterface.munmap(b.va_addr, b.size)
+@@ -296,6 +340,8 @@ class PCIIfaceBase:
+       paddrs, aspace = [(x, 0x1000) for x in System.system_paddrs(int(b.va_addr), round_up(b.size, 0x1000))], AddrSpace.SYS
+       snooped, uncached = True, True
+     elif (ifa:=getattr(b.owner, "iface", None)) is not None and isinstance(ifa, PCIIfaceBase):
++      if hasattr(b.meta,"arena_shard") and ifa.pci_dev is not self.pci_dev:
++        raise RuntimeError("Arena DART addresses belong to the originating PCI device")
+       if ifa.is_bar_small(): raise RuntimeError(f"P2P mapping not supported for small bar devices: {b.owner} -> {self.dev}")
+ 
+       snooped, uncached = True, b.meta.mapping.uncached
+@@ -418,30 +464,175 @@ class APLRemotePCIDevice(RemotePCIDevice):
+ 
+   @classmethod
+   def ensure_app(cls):
+-    commit = "c0d024f9ff0e1dc8fdf217f255da7101d91e8323"
+-    app_name = f"TinyGPU_{commit}.zip"
+-    if (_ensure_downloads_dir() / app_name).is_file() and os.path.exists(cls.APP_PATH): return
+-    print("Downloading TinyGPU.app...")
+-    with contextlib.suppress(RuntimeError): system("pkill -f TinyGPU")
+-    system(f"ditto -xk {fetch(f'https://github.com/tinygrad/tinygpu_releases/raw/{commit}/TinyGPU.zip', name=app_name)} /Applications")
+-    print(system(f"{cls.APP_PATH} install"))
++    if not os.access(cls.APP_PATH, os.X_OK): raise FileNotFoundError(cls.APP_PATH)
+ 
+   def __init__(self, devpref:str, pcibus:str):
+-    self.ensure_app()
+-    sock_path, sock = getenv("APL_REMOTE_SOCK", temp("tinygpu.sock")), socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+-    for i in range(100):
+-      with contextlib.suppress(ConnectionRefusedError, FileNotFoundError):
+-        sock.connect(sock_path)
+-        break
+-      if i == 0: subprocess.Popen([self.APP_PATH, "server", sock_path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+-      time.sleep(0.05)
+-    else: raise RuntimeError(f"Failed to connect to TinyGPU server at {sock_path}.")
+-    super().__init__(devpref, "usb4", sock=sock)
++    from tinygrad.runtime.support.tinygpu_transport import Session
++    import fcntl
++    self.pcibus, self.dev_id, self.peer_group = "usb4", 0, "usb4"
++    self._dma, self._pool, self._pooled_size, self._bars = {}, {}, 0, {}
++    # The original runtime and this overlay share this same lock. Take it before connecting or launching.
++    self.lock_fd = os.open(temp(f"{devpref.lower()}_usb4.lock"), os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
++    self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
++    try:
++      fcntl.flock(self.lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
++      sock_path = os.environ.get("APL_REMOTE_SOCK", temp("tinygpu.sock"))
++      try: self.sock.connect(sock_path)
++      except FileNotFoundError:
++        if "APL_REMOTE_SOCK" in os.environ: raise  # an explicitly selected endpoint must already exist
++        self.ensure_app()
++        subprocess.Popen([self.APP_PATH, "server", sock_path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
++        for _ in range(100):
++          time.sleep(0.05)
++          try:
++            self.sock.connect(sock_path)
++            break
++          except (ConnectionRefusedError, FileNotFoundError): pass
++        else: raise RuntimeError(f"Failed to connect to TinyGPU server at {sock_path}")
++      self.session = Session(self.sock)
++      if os.getenv("TINYGPU_REQUIRE_RW_DMA") == "1":
++        try: self.session.require_hardware_rw_dma()
++        except BaseException:
++          if self.session.ring is not None: self.session.ring.close()
++          raise
++    except BaseException:
++      self.sock.close()
++      os.close(self.lock_fd)
++      raise
++
++  def _rpc(self, sock, dev_id, cmd, *args, bar=0, readout_size=0, payload=b'', has_fd=False):
++    if payload or dev_id or sock is not self.sock: raise ValueError("Invalid local TinyGPU request")
++    return self.session.rpc(cmd, *args, bar=bar, out=readout_size, fd_expected=has_fd)
+ 
+-  def alloc_sysmem(self, size:int, vaddr:int=0, contiguous:bool=False) -> tuple[MMIOInterface, list[int]]:
+-    mapped_size, _, _, fd = self._rpc(self.sock, self.dev_id, RemoteCmd.MAP_SYSMEM_FD, size, int(contiguous), has_fd=True)
+-    memview = MMIOInterface(FileIOInterface(fd=fd).mmap(0, mapped_size, mmap.PROT_READ | mmap.PROT_WRITE, mmap.MAP_SHARED, 0), mapped_size, fmt='B')
++  def bar_info(self, bar_idx:int) -> tuple[int, int]:
++    if bar_idx not in self._bars: self._bars[bar_idx] = self.session.rpc(RemoteCmd.MAP_BAR, bar=bar_idx)[:2]
++    return self._bars[bar_idx]
+ 
+-    # paddrs are returned as (paddr, size) pairs until a (paddr=0, size=0) terminator in the beginning of the mapping.
+-    paddrs_raw = list(itertools.takewhile(lambda p: p[1] != 0, zip(memview.view(fmt='Q')[0::2], memview.view(fmt='Q')[1::2])))
+-    return memview, [p + i for p, sz in paddrs_raw for i in range(0, sz, 0x1000)][:ceildiv(size, 0x1000)]
++  def map_bar(self, bar, off=0, addr=0, size=None, fmt='B'):
++    if not 0 <= bar < 6: raise ValueError("Invalid PCI BAR")
++    total = self.bar_info(bar)[1]
++    span = total-off if size is None else size
++    if off < 0 or span < 0 or off > total or span > total-off: raise ValueError("BAR mapping outside the device aperture")
++    return RemoteMMIOInterface(self,bar,span,fmt,off=off)
++
++  def _bar_span(self, bar, off, size):
++    if not 0 <= bar < 6 or off < 0 or size < 0 or off+size > self.bar_info(bar)[1]: raise ValueError("BAR span out of range")
++
++  def _bulk_write(self, cmd, idx, offset, data):
++    if cmd != RemoteCmd.MMIO_WRITE: raise ValueError("Unsupported local bulk write")
++    self._bar_span(idx, offset, memoryview(data).nbytes)
++    self.session.write(idx, offset, data)
++
++  def _bulk_read(self, cmd, idx, offset, size):
++    if cmd != RemoteCmd.MMIO_READ: raise ValueError("Unsupported local bulk read")
++    self._bar_span(idx, offset, size)
++    return self.session.read(idx, offset, size)
++
++  def write_batch(self, writes):
++    """List of (BAR, byte offset, width, value) for ordered MMIO/doorbell writes."""
++    from tinygrad.runtime.support.tinygpu_transport import Op, REQ
++    ops = []
++    for bar, off, width, value in writes:
++      if width not in (4,8) or off % width or not 0 <= value < 1 << (8*width): raise ValueError("Invalid scalar write")
++      self._bar_span(bar, off, width)
++      ops.append(Op(2, bar, off, value, width=width))
++    if not ops: return
++    with self.session.lock:
++      if self.session.ring is not None:
++        for i in range(0, len(ops), 256): self.session.submit(ops[i:i+256])
++      else:
++        # The v1 daemon still dispatches every record separately, in this order, without an ACK.
++        for i in range(0, len(ops), 256):
++          batch = bytearray()
++          for op in ops[i:i+256]:
++            batch.extend(REQ.pack(7, 0, op.bar, op.offset, op.width, 0))
++            batch.extend(op.value.to_bytes(op.width, 'little'))
++          try: self.sock.sendall(batch)
++          except BaseException:
++            self.session.abort()
++            raise
++
++  def poll_register(self, bar, offset, mask, expected, limit=1024, *, return_last=False):
++    import errno
++    from tinygrad.runtime.support.tinygpu_transport import Op, RingCommandError
++    if offset % 4 or not 0 < limit <= 65536 or not 0 <= mask < 2**32 or not 0 <= expected < 2**32: raise ValueError("Invalid register poll")
++    self._bar_span(bar, offset, 4)
++    if self.session.ring is not None:
++      try: return self.session.submit([Op(3, bar, offset, expected, mask, width=4, limit=limit)])[0]
++      except RingCommandError as e:
++        if return_last and e.errno == errno.ETIMEDOUT: return e.value
++        raise
++    for _ in range(limit):
++      val = int.from_bytes(self.session.read(bar, offset, 4), 'little')
++      if val & mask == expected & mask: return val
++    if return_last: return val
++    raise TimeoutError("MMIO poll limit reached")
++
++  def alloc_sysmem(self, size:int, vaddr:int=0, contiguous:bool=False) -> tuple[MMIOInterface, list[int]]:
++    from tinygrad.runtime.support.tinygpu_transport import GPU_PAGE
++    view, segments = self.alloc_sysmem_runs(size, contiguous)
++    try: pages = [a+i for a,n in segments for i in range(0,n,GPU_PAGE)][:ceildiv(size,GPU_PAGE)]
++    except BaseException:
++      self.release_sysmem(view)
++      raise
++    return view,pages
++
++  def alloc_sysmem_runs(self, size:int, contiguous:bool=False):
++    if size <= 0: raise ValueError("Empty DMA allocation")
++    key = (round_up(size, mmap.PAGESIZE), contiguous)
++    with self.session.lock:
++      if self._pool.get(key):
++        mm, segments, handle = self._pool[key].pop()
++        self._pooled_size -= len(mm)
++        ctypes.memset(ctypes.addressof(ctypes.c_ubyte.from_buffer(mm)), 0, len(mm))
++      else: mm, segments, handle = self.session.allocate(*key)
++      addr = ctypes.addressof(ctypes.c_ubyte.from_buffer(mm))
++      self._dma[addr] = (mm, segments, handle, key)
++      view = MMIOInterface(addr, len(mm))
++      return view, segments
++
++  def dma_runs(self, view): return self._dma[view.addr][1]
++
++  def release_sysmem(self, view):
++    from tinygrad.runtime.support.tinygpu_transport import CAP_DMA
++    with self.session.lock:
++      mm, segments, handle, key = self._dma[view.addr]
++      if self.session.flags & CAP_DMA:
++        self.session.release(handle)
++        mm.close()
++      elif self._pooled_size + len(mm) <= (64 << 20):
++        self._pool.setdefault(key, []).append((mm, segments, handle))
++        self._pooled_size += len(mm)
++      else: mm.close()
++      del self._dma[view.addr]
++
++  def finish_after_gpu_idle(self):
++    """The AMD owner has waited for its timeline and disabled all compute/SDMA queues."""
++    from tinygrad.runtime.support.tinygpu_transport import CAP_DMA
++    if self.lock_fd < 0: return
++    try:
++      if self.session.flags & CAP_DMA: self.session.rpc(16)
++    finally:
++      # Host-side views may still be inspected by tinygrad teardown. Keep mmap owners alive.
++      self.session.abort()
++      os.close(self.lock_fd)
++      self.lock_fd = -1
++
++  def close(self):
++    """End an idle session. Before calling, fence external engines and retire every borrowed view."""
++    try:
++      self.session.abort()
++      if self.session.ring is not None:
++        self.session.ring.close()
++        self.session.ring = None
++      for mm, _, _, _ in self._dma.values(): mm.close()
++      for pool in self._pool.values():
++        for mm, _, _ in pool: mm.close()
++      self._pool.clear()
++      self._dma.clear()
++      self._pooled_size = 0
++      self._bars.clear()
++    finally:
++      if self.lock_fd >= 0:
++        os.close(self.lock_fd)
++        self.lock_fd = -1
+diff --git a/tinygrad/runtime/support/tinygpu_arena.py b/tinygrad/runtime/support/tinygpu_arena.py
+new file mode 100644
+index 0000000..4c69946
+--- /dev/null
++++ b/tinygrad/runtime/support/tinygpu_arena.py
+@@ -0,0 +1,119 @@
++"""Device-scoped storage for page-aligned shared allocations. The caller fences before returning a lease."""
++import bisect
++import ctypes
++import mmap
++import threading
++from tinygrad.helpers import round_up
++from tinygrad.runtime.support.hcq import HCQBuffer
++from tinygrad.runtime.support.memory import VirtMapping
++
++class _Shard:
++  def __init__(self, backing):
++    self.backing = backing
++    self.holes = [(0, backing.size)]
++    self.last = None
++    self.metal_owner = None
++    self.metal_lib = None
++
++  def reserve(self, size):
++    for idx, (start, length) in enumerate(self.holes):
++      if length < size: continue
++      if length == size: self.holes.pop(idx)
++      else: self.holes[idx] = (start+size, length-size)
++      return start
++    return None
++
++  def put(self, offset, size):
++    idx = bisect.bisect_left(self.holes, (offset, 0))
++    if idx < len(self.holes) and offset+size == self.holes[idx][0]:
++      size += self.holes.pop(idx)[1]
++    if idx and sum(self.holes[idx-1]) == offset:
++      start, prev = self.holes[idx-1]
++      self.holes[idx-1] = (start, prev+size)
++    else: self.holes.insert(idx, (offset,size))
++
++  def template(self, offset, size):
++    if self.last is not None and self.last[:2] == (offset,size): return self.last[2:]
++    parent = self.backing.meta.mapping
++    runs, left, skip = [], size, offset
++    for address, length in parent.paddrs:
++      if skip >= length:
++        skip -= length
++        continue
++      take = min(length-skip, left)
++      runs.append((address+skip, take))
++      left -= take
++      if not left: break
++      skip = 0
++    if left: raise ValueError("DART mapping does not span the requested arena slice")
++    mapping = VirtMapping(parent.va_addr+offset,size,runs,aspace=parent.aspace,snooped=parent.snooped,uncached=parent.uncached)
++    meta = type(self.backing.meta)(mapping,True,runs[0][0])
++    meta.arena_shard = self
++    view = self.backing.view.view(offset,size,'B')
++    self.last = (offset,size,meta,view)
++    return meta,view
++
++class HostArena:
++  def __init__(self, iface, shard_bytes, max_shards=4):
++    self.iface, self.shard_bytes, self.max_shards = iface, shard_bytes, max_shards
++    self.shards, self.active = [], {}
++    self.lock = threading.RLock()
++
++  def allocate(self, size, zero=False):
++    """Return a fresh lease on already mapped storage, or None if a dedicated mapping is needed."""
++    size = round_up(size, mmap.PAGESIZE)
++    if size <= 0: raise ValueError("Empty arena allocation")
++    if size > self.shard_bytes: return None
++    with self.lock:
++      for shard in self.shards:
++        if (offset := shard.reserve(size)) is not None: break
++      else:
++        if len(self.shards) >= self.max_shards: return None
++        from tinygrad.runtime.support.tinygpu_transport import RPCError
++        try: backing = self.iface.alloc(self.shard_bytes, host=True, arena=False)
++        except (RPCError,MemoryError):
++          # A fragmented v1 machine may support the smaller caller allocation but not a whole slab.
++          self.max_shards = len(self.shards)
++          return None
++        shard = _Shard(backing)
++        self.shards.append(shard)
++        offset = shard.reserve(size)
++      try:
++        meta, view = shard.template(offset,size)
++        buf = HCQBuffer(meta.mapping.va_addr,size,meta=meta,view=view,owner=self.iface.dev)
++        if zero: ctypes.memset(view.addr,0,size)
++        self.active[buf.va_addr] = buf
++        return buf
++      except BaseException:
++        shard.put(offset,size)
++        raise
++
++  def release(self, buf):
++    with self.lock:
++      if self.active.get(buf.va_addr) is not buf: raise ValueError("Foreign, offset, or stale arena lease")
++      self.active.pop(buf.va_addr)
++      shard = buf.meta.arena_shard
++      shard.put(buf.va_addr-shard.backing.va_addr,buf.size)
++
++  def location(self, buf):
++    shard = buf.meta.arena_shard
++    if self.active.get(buf.base.va_addr) is not buf.base: raise ValueError("Arena lease has expired")
++    return shard.backing, buf.va_addr-shard.backing.va_addr
++
++  def metal(self, buf, lib):
++    with self.lock:
++      backing, offset = self.location(buf)
++      shard = buf.meta.arena_shard
++      if not shard.metal_owner:
++        owner = lib.tg_metal_wrap(backing.view.addr, backing.size)
++        if not owner: raise MemoryError("Metal could not wrap the DART arena")
++        shard.metal_owner, shard.metal_lib = owner, lib
++      return shard.metal_owner, offset
++
++  def finish(self):
++    """AMD queues are stopped, Metal users have completed their commands, and the session is ending."""
++    for shard in self.shards:
++      if shard.metal_owner:
++        shard.metal_lib.tg_metal_destroy(shard.metal_owner)
++        shard.metal_owner = None
++    # The session owns the backing mmap handles. Its normal finish retires DART once for all slabs.
+diff --git a/tinygrad/runtime/support/tinygpu_transport.py b/tinygrad/runtime/support/tinygpu_transport.py
+new file mode 100644
+index 0000000..4dde41f
+--- /dev/null
++++ b/tinygrad/runtime/support/tinygpu_transport.py
+@@ -0,0 +1,223 @@
++"""TinyGPU's local AF_UNIX transport. A Session owns one producer and one control stream."""
++import array
++import contextlib
++import ctypes as C
++import mmap
++import os
++from pathlib import Path
++import socket
++import struct
++import threading
++
++REQ = struct.Struct("<BIIQQQ")
++RESP = struct.Struct("<BQQ")
++PAIR = struct.Struct("<QQ")
++BULK = 64 << 20
++GPU_PAGE = 4096
++CAP_RING, CAP_DMA = 1, 2
++
++class RPCError(RuntimeError): pass
++
++class RingCommandError(OSError):
++  """The server completed this command and reported its status and final read value."""
++  def __init__(self, index, status, value):
++    super().__init__(status, f"Ring command {index}: {os.strerror(status)}")
++    self.value = value
++
++def exact(sock, length):
++  if not length: return b''
++  part = sock.recv(length)
++  if len(part) == length: return part
++  chunks, remaining = [part], length-len(part)
++  while remaining and chunks[-1]:
++    chunks.append(sock.recv(remaining))
++    remaining -= len(chunks[-1])
++  if remaining: raise EOFError("Truncated TinyGPU response")
++  return b''.join(chunks)
++
++def send_parts(sock, *parts):
++  parts = [memoryview(p).cast('B') for p in parts if len(p)]
++  while parts:
++    sent = sock.sendmsg(parts)
++    if not sent: raise EOFError("TinyGPU socket closed during send")
++    while parts and sent >= len(parts[0]): sent -= len(parts.pop(0))
++    if parts and sent: parts[0] = parts[0][sent:]
++
++class Op(C.Structure):
++  _fields_ = [('op', C.c_uint32), ('bar', C.c_uint32), ('offset', C.c_uint64), ('value', C.c_uint64),
++              ('mask', C.c_uint64), ('window_offset', C.c_uint64), ('width', C.c_uint32), ('limit', C.c_uint32),
++              ('status', C.c_int32), ('reserved', C.c_uint32)]
++
++class Session:
++  def __init__(self, sock):
++    self.sock, self.lock = sock, threading.RLock()
++    self.flags, self.ring, self.lib, self.closed = 0, None, None, False
++    # v1 reports unknown commands with an empty error. A driver/service error has a message.
++    try: abi, self.flags, _, _ = self.rpc(15)
++    except RPCError as e:
++      if e.args != ('',): raise
++      return
++    if abi != 1: raise ValueError(f"Unsupported TinyGPU server ABI {abi}")
++    if self.flags & CAP_RING and not os.getenv("TINYGPU_DISABLE_RING"):
++      default = Path(__file__).resolve().parents[4] / 'build/libtinygpu_ring.dylib'
++      self.lib = C.CDLL(os.environ.get('TINYGPU_RING_LIB', str(default)))
++      self.lib.tg_ring_submit.argtypes = [C.c_void_p, C.POINTER(Op), C.c_uint32]
++      self.lib.tg_ring_submit.restype = C.c_int
++      size, self.window, _, fd = self.rpc(12, 1, fd_expected=True)
++      try:
++        if self.window != 65536 or size != self.window + BULK: raise ValueError("Invalid TinyGPU ring layout")
++        self.ring = mmap.mmap(fd, size)
++      finally: os.close(fd)
++      self.base = C.addressof(C.c_ubyte.from_buffer(self.ring))
++
++  def require_hardware_rw_dma(self):
++    if self.flags & 4: raise RuntimeError("A simulated TinyGPU cannot issue hardware DMA")
++    if self.flags & CAP_DMA or getattr(self,"verified_legacy_r9700",False): return
++    # This specific installed v1 R9700 has completed bidirectional byte-for-byte validation.
++    # A generic legacy input descriptor still carries no universal D2H guarantee.
++    sock = getattr(self,"sock",None)
++    if sock is None or sock.family != socket.AF_UNIX or mmap.PAGESIZE != 16384 or os.uname().sysname != 'Darwin':
++      raise RuntimeError("Unverified legacy DMA transport")
++    get_peer = C.CDLL(None).getpeereid
++    get_peer.argtypes = [C.c_int,C.POINTER(C.c_uint),C.POINTER(C.c_uint)]
++    uid, gid = C.c_uint(), C.c_uint()
++    if get_peer(sock.fileno(),C.byref(uid),C.byref(gid)) or uid.value != os.geteuid():
++      raise RuntimeError("Legacy TinyGPU peer ownership could not be verified")
++    if os.getenv("TINYGPU_PCI_LINK") == "Link down" or self.rpc(3,0,4)[0] != 0x75511002:
++      raise RuntimeError("Legacy bidirectional DMA is verified only on the connected 1002:7551 R9700")
++    self.verified_legacy_r9700 = True
++
++  def abort(self):
++    # A partial request, partial segment table, or indeterminate ring completion cannot be replayed.
++    self.closed = True
++    with contextlib.suppress(OSError): self.sock.shutdown(socket.SHUT_RDWR)
++    self.sock.close()
++
++  def rpc(self, cmd, a=0, b=0, c=0, *, bar=0, out=0, fd_expected=False):
++    with self.lock:
++      fds = []
++      try:
++        self.sock.sendall(REQ.pack(cmd, 0, bar, a, b, c))
++        if fd_expected:
++          raw, cmsgs, flags, _ = self.sock.recvmsg(RESP.size, socket.CMSG_SPACE(4 * 4))
++          for lvl, typ, buf in cmsgs:
++            if (lvl, typ) == (socket.SOL_SOCKET, socket.SCM_RIGHTS):
++              items = array.array("i")
++              items.frombytes(buf[:len(buf)//items.itemsize*items.itemsize])
++              fds.extend(items)
++          if flags & socket.MSG_CTRUNC: raise ValueError("Truncated TinyGPU SCM_RIGHTS")
++          raw += exact(self.sock, RESP.size-len(raw))
++        else: raw = exact(self.sock, RESP.size)
++        status, r0, r1 = RESP.unpack(raw)
++        if status:
++          if r0 > 65536: raise ValueError("Oversized TinyGPU error")
++          raise RPCError(exact(self.sock, r0).decode(errors='replace'))
++        if len(fds) != int(fd_expected): raise ValueError("Missing or unexpected TinyGPU file descriptor")
++        if fds: os.set_inheritable(fds[0], False)
++        if out and cmd == 6 and r0 != out: raise ValueError("Unexpected MMIO response length")
++        data = exact(self.sock, out) if out else None
++        return r0, r1, data, (fds.pop() if fds else None)
++      except RPCError: raise
++      except BaseException:
++        self.abort()
++        raise
++      finally:
++        for fd in fds: os.close(fd)
++
++  def submit(self, operations):
++    """Submit dependent commands in order. Errors never cause the batch to be replayed."""
++    if self.ring is None: raise RuntimeError("This server has no negotiated ring")
++    if not 1 <= len(operations) <= 256: raise ValueError("Expected 1 to 256 ring operations")
++    with self.lock:
++      if self.closed: raise ConnectionError("TinyGPU session is closed")
++      ops = (Op*len(operations))(*operations)
++      if err := self.lib.tg_ring_submit(self.base, ops, len(ops)):
++        self.abort()
++        raise OSError(err, "Ring transport failed; the connection is closed")
++      for i, op in enumerate(ops):
++        if op.status: raise RingCommandError(i, op.status, op.value)
++      return [op.value for op in ops]
++
++  def read(self, bar, offset, size):
++    if offset < 0 or size < 0: raise ValueError("Negative BAR span")
++    with self.lock:
++      if self.ring is not None and size in (4, 8) and offset % size == 0:
++        return self.submit([Op(1, bar, offset, width=size)])[0].to_bytes(size, 'little')
++      chunks = []
++      for i in range(0, size, BULK):
++        length = min(BULK, size-i)
++        if self.ring is not None:
++          self.submit([Op(5, bar, offset+i, width=length)])
++          chunks.append(self.ring[self.window:self.window+length])
++        else: chunks.append(self.rpc(6, offset+i, length, bar=bar, out=length)[2])
++      return b''.join(chunks)
++
++  def write(self, bar, offset, data):
++    if offset < 0: raise ValueError("Negative BAR offset")
++    with self.lock:
++      data = memoryview(data).cast('B')
++      if self.ring is not None and len(data) in (4, 8) and offset % len(data) == 0:
++        self.submit([Op(2, bar, offset, int.from_bytes(data,'little'), width=len(data))])
++        return
++      for i in range(0, len(data), BULK):
++        part = data[i:i+BULK]
++        if self.ring is not None:
++          self.ring[self.window:self.window+len(part)] = part
++          self.submit([Op(4, bar, offset+i, width=len(part))])
++        else:
++          try: send_parts(self.sock, REQ.pack(7, 0, bar, offset+i, len(part), 0), part)
++          except BaseException:
++            self.abort()
++            raise
++
++  @contextlib.contextmanager
++  def shared_window(self):
++    """Keep exclusive use through the transfer. Submit op 4/5 inside the context."""
++    with self.lock:
++      if self.ring is None: raise RuntimeError("No shared transfer window")
++      with memoryview(self.ring)[self.window:] as view: yield view
++
++  def allocate(self, length, contiguous):
++    if length <= 0: raise ValueError("Empty DMA allocation")
++    page = mmap.PAGESIZE
++    rounded = (length+page-1)//page*page
++    with self.lock:
++      v2 = bool(self.flags & CAP_DMA)
++      size, handle, _, fd = self.rpc(13 if v2 else 2, rounded, int(contiguous), fd_expected=True)
++      mm, framed = None, not v2
++      try:
++        if v2:
++          count, = struct.unpack('<I', exact(self.sock, 4))
++          if not 0 < count <= 65536: raise ValueError("Invalid DMA segment count")
++          table = exact(self.sock, count*PAIR.size)
++          framed = True
++          segments = list(PAIR.iter_unpack(table))
++        if size != rounded: raise ValueError("DMA allocation size differs from request")
++        mm = mmap.mmap(fd, size)
++        if not v2:
++          # v1 puts at most 8192 bytes of descriptors in the payload. Avoid scanning/slicing all VRAM.
++          segments = []
++          for off in range(0, min(size, 8192), PAIR.size):
++            addr, nbytes = PAIR.unpack_from(mm, off)
++            if nbytes == 0:
++              if addr: raise ValueError("Malformed v1 DMA terminator")
++              mm[:off+PAIR.size] = bytes(off+PAIR.size)
++              break
++            segments.append((addr, nbytes))
++          else: raise ValueError("Unterminated v1 DMA table")
++        if any(n <= 0 or n % GPU_PAGE or a % GPU_PAGE or a+n > 1 << 64 for a,n in segments) or sum(n for _,n in segments) != size:
++          raise ValueError("DMA segments do not exactly cover whole GPU pages")
++        if contiguous and any(a+n != next_a for (a,n),(next_a,_) in zip(segments,segments[1:])):
++          raise RuntimeError("Server could not supply contiguous device addresses")
++        return mm, segments, handle
++      except BaseException:
++        # A local mmap/validation failure occurred before the address reached any DMA engine.
++        # A v2 handle can be rolled back individually once the complete wire reply has been consumed.
++        if mm is not None: mm.close()
++        if framed: self.release(handle)
++        else: self.abort()
++        raise
++      finally: os.close(fd)
++
++  def release(self, handle):
++    if self.flags & CAP_DMA: self.rpc(14, handle)

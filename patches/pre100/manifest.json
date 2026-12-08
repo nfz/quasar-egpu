@@ -1,0 +1,7 @@
+{
+  "src/tinygrad/runtime/ops_amd.py": "d7b3d5ad0a3634d0071c53b192b7460c0808e1ce13fce45fff47f18c816fdd41",
+  "src/tinygrad/runtime/support/am/ip.py": "f0417cb463eca8771f97d2a51e32de74ff876f3acf358934ec478af0cd86beea",
+  "src/tinygrad/runtime/support/system.py": "3844820665f5549bf9f0dc24a294e9bc1ef6172e3988457b24ad37f40970db91",
+  "src/tinygrad/runtime/support/tinygpu_transport.py": "8e34999b7e6bb99b2d0129168554892458765f7d21aa33ec1d96ccd9dd700891",
+  "tinygpu_overlay.py": "27a3ccef26f038ba295f3ef1317ba018a3edced0515e6b16d5de7f5b09197130"
+}
